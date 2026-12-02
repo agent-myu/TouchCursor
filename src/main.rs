@@ -1866,6 +1866,11 @@ fn main() {
         Shell_NotifyIconW(NIM_ADD, &mut d);
         // 起動したらすぐパッドモードで開始する
         set_mode(hwnd, Mode::Pad);
+        // 初回起動 (touch-cursor.ini が無い) はキャリブレーションを
+        // 自動で開く。「保存して閉じる」で ini ができれば次回は出ない
+        if !settings_path().exists() {
+            open_calibration(hwnd);
+        }
 
         let mut msg = Msg {
             hwnd: 0,
