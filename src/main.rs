@@ -41,6 +41,7 @@ const MOUSEEVENTF_LEFTUP: u32 = 0x0004;
 const MOUSEEVENTF_RIGHTDOWN: u32 = 0x0008;
 const MOUSEEVENTF_RIGHTUP: u32 = 0x0010;
 const MOUSEEVENTF_WHEEL: u32 = 0x0800;
+const MOUSEEVENTF_ABSOLUTE: u32 = 0x8000;
 const WHEEL_DELTA: i32 = 120;
 
 const MOD_ALT: u32 = 0x0001;
@@ -519,14 +520,16 @@ fn on_touch(hwnd: Hwnd, count: usize, handle: isize) {
                 c.y = y;
                 if st.mode == Mode::Pad && !st.session_consumed {
                     if n == 1 {
-                        // 実カーソルを自前で積算して SetCursorPos で動かす。
-                        // SendInput の相対移動は Windows のポインタ加速と丸めで
-                        // 「相対移動らしくない」感触になったため使わない。
-                        // 小数部を保持するのでゆっくりした動きでも失われない。
+                        // 位置は自前で小数部まで積算し、SendInput の絶対座標で注入する。
+                        // - 相対 SendInput はポインタ加速+丸めで感触が崩れた
+                        // - SetCursorPos はタッチ中にカーソルが隠れて見えなかった
+                        // 絶対座標ならマウス入力扱いでカーソルが表示され続け、加速もない。
                         let (sw, sh) = unsafe { (GetSystemMetrics(0), GetSystemMetrics(1)) };
                         st.cursor_x = (st.cursor_x + dx * GAIN).clamp(0.0, (sw - 1) as f32);
                         st.cursor_y = (st.cursor_y + dy * GAIN).clamp(0.0, (sh - 1) as f32);
-                        unsafe { SetCursorPos(st.cursor_x.round() as i32, st.cursor_y.round() as i32) };
+                        let nx = (st.cursor_x * 65535.0 / (sw - 1) as f32).round() as i32;
+                        let ny = (st.cursor_y * 65535.0 / (sh - 1) as f32).round() as i32;
+                        send_mouse(nx, ny, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE);
                     } else if n == 2 {
                         st.wheel_acc += dy / 2.0;
                         while st.wheel_acc <= -WHEEL_STEP_PX {
