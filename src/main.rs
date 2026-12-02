@@ -240,6 +240,7 @@ extern "system" {
     fn SetForegroundWindow(hwnd: Hwnd) -> i32;
     fn GetCursorPos(pt: *mut Point) -> i32;
     fn SetCursorPos(x: i32, y: i32) -> i32;
+    fn SetWindowRgn(hwnd: Hwnd, rgn: isize, redraw: i32) -> i32;
     fn MessageBoxW(hwnd: Hwnd, text: *const u16, caption: *const u16, typ: u32) -> i32;
     fn DrawTextW(hdc: isize, text: *const u16, count: i32, rect: *mut Rect, format: u32) -> i32;
 }
@@ -265,7 +266,11 @@ extern "system" {
     fn SelectObject(hdc: isize, obj: isize) -> isize;
     fn Polygon(hdc: isize, points: *const Point, count: i32) -> i32;
     fn CreatePen(style: i32, width: i32, color: u32) -> isize;
+    fn CreateRectRgn(x1: i32, y1: i32, x2: i32, y2: i32) -> isize;
+    fn CombineRgn(dst: isize, src1: isize, src2: isize, mode: i32) -> i32;
 }
+
+const RGN_DIFF: i32 = 3;
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -301,10 +306,18 @@ struct State {
     session_moved: bool,
     session_consumed: bool,
     wheel_acc: f32,
-    cursor_x: f32,
-    cursor_y: f32,
     main_hwnd: Hwnd,
-    stop_hwnd: Hwnd,
+}
+
+/// 緊急停止エリア (画面右下)。オーバーレイ内蔵。
+fn stop_rect() -> Rect {
+    let (sw, sh) = unsafe { (GetSystemMetrics(0), GetSystemMetrics(1)) };
+    Rect {
+        left: sw - STOP_SIZE - 12,
+        top: sh - STOP_SIZE - 60,
+        right: sw - 12,
+        bottom: sh - 60,
+    }
 }
 
 static mut STATE: Option<State> = None;
@@ -332,21 +345,31 @@ fn send_mouse(dx: i32, dy: i32, data: i32, flags: u32) {
     }
 }
 
-/// クリックはオーバーレイの下のアプリへ届けるため、一瞬だけ隠して注入する。
+/// クリックを下のアプリへ届けるため、カーソル位置に小さな穴
+/// (ウィンドウリージョンの切り抜き) を開けて注入する。
+/// オーバーレイ自体は表示したままなのでチラつかない。
 fn click(hwnd: Hwnd, right: bool) {
     let (down, up) = if right {
         (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP)
     } else {
         (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP)
     };
+    let mut cur = Point::default();
+    unsafe { GetCursorPos(&mut cur) };
+    let (cx, cy) = (cur.x, cur.y);
     unsafe {
-        ShowWindow(hwnd, SW_HIDE);
-        Sleep(15);
+        let (sw, sh) = (GetSystemMetrics(0), GetSystemMetrics(1));
+        let full = CreateRectRgn(0, 0, sw, sh);
+        let hole = CreateRectRgn(cx - 6, cy - 6, cx + 6, cy + 6);
+        CombineRgn(full, full, hole, RGN_DIFF);
+        DeleteObject(hole);
+        SetWindowRgn(hwnd, full, 1); // リージョンの所有権は OS へ移る
         send_mouse(0, 0, 0, down);
+        Sleep(10);
         send_mouse(0, 0, 0, up);
-        Sleep(15);
-        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        Sleep(10);
+        SetWindowRgn(hwnd, 0, 1);
+        InvalidateRect(hwnd, std::ptr::null(), 1);
     }
 }
 
@@ -421,28 +444,12 @@ fn set_mode(hwnd: Hwnd, mode: Mode) {
         match mode {
             Mode::Pad => {
                 let (sw, sh) = (GetSystemMetrics(0), GetSystemMetrics(1));
-                let mut pt = Point::default();
-                GetCursorPos(&mut pt);
-                st.cursor_x = pt.x as f32;
-                st.cursor_y = pt.y as f32;
                 SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, sw, sh, SWP_NOACTIVATE);
                 SetLayeredWindowAttributes(hwnd, 0, ALPHA_PAD, LWA_ALPHA);
                 ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                // 緊急停止ボタン (右下)
-                SetWindowPos(
-                    st.stop_hwnd,
-                    HWND_TOPMOST,
-                    sw - STOP_SIZE - 12,
-                    sh - STOP_SIZE - 60,
-                    STOP_SIZE,
-                    STOP_SIZE,
-                    SWP_NOACTIVATE,
-                );
-                ShowWindow(st.stop_hwnd, SW_SHOWNOACTIVATE);
             }
             Mode::Hidden => {
                 ShowWindow(hwnd, SW_HIDE);
-                ShowWindow(st.stop_hwnd, SW_HIDE);
             }
         }
         InvalidateRect(hwnd, std::ptr::null(), 1);
@@ -470,6 +477,14 @@ fn on_touch(hwnd: Hwnd, count: usize, handle: isize) {
         let x = ti.x as f32 / 100.0;
         let y = ti.y as f32 / 100.0;
         if ti.dw_flags & TOUCHEVENTF_DOWN != 0 {
+            // 緊急停止エリアに触れたら即終了
+            if state().mode == Mode::Pad {
+                let sr = stop_rect();
+                if x >= sr.left as f32 && x < sr.right as f32 && y >= sr.top as f32 && y < sr.bottom as f32 {
+                    unsafe { PostQuitMessage(0) };
+                    return;
+                }
+            }
             let st = state();
             if st.contacts.is_empty() {
                 st.session_start = now;
@@ -487,7 +502,6 @@ fn on_touch(hwnd: Hwnd, count: usize, handle: isize) {
         } else if ti.dw_flags & TOUCHEVENTF_MOVE != 0 {
             let st = state();
             let n = st.contacts.len();
-            let mut redraw = false;
             if let Some(c) = st.contacts.get_mut(&ti.dw_id) {
                 let dx = x - c.x;
                 let dy = y - c.y;
@@ -499,12 +513,13 @@ fn on_touch(hwnd: Hwnd, count: usize, handle: isize) {
                 c.y = y;
                 if st.mode == Mode::Pad && !st.session_consumed {
                     if n == 1 {
-                        // 自前カーソルを相対移動し、実カーソルも同期
-                        let (sw, sh) = unsafe { (GetSystemMetrics(0), GetSystemMetrics(1)) };
-                        st.cursor_x = (st.cursor_x + dx * GAIN).clamp(0.0, (sw - 1) as f32);
-                        st.cursor_y = (st.cursor_y + dy * GAIN).clamp(0.0, (sh - 1) as f32);
-                        unsafe { SetCursorPos(st.cursor_x as i32, st.cursor_y as i32) };
-                        redraw = true;
+                        // 実カーソルをマウス入力として相対移動させる
+                        // (SetCursorPos ではなく SendInput: タッチ中もカーソルが表示され続ける)
+                        let mx = (dx * GAIN).round() as i32;
+                        let my = (dy * GAIN).round() as i32;
+                        if mx != 0 || my != 0 {
+                            send_mouse(mx, my, 0, MOUSEEVENTF_MOVE);
+                        }
                     } else if n == 2 {
                         st.wheel_acc += dy / 2.0;
                         while st.wheel_acc <= -WHEEL_STEP_PX {
@@ -517,9 +532,6 @@ fn on_touch(hwnd: Hwnd, count: usize, handle: isize) {
                         }
                     }
                 }
-            }
-            if redraw {
-                unsafe { InvalidateRect(hwnd, std::ptr::null(), 1) };
             }
         } else if ti.dw_flags & TOUCHEVENTF_UP != 0 {
             let st = state();
@@ -560,30 +572,6 @@ fn on_timer(hwnd: Hwnd) {
 }
 
 // ---------- 描画 ----------
-fn draw_cursor_arrow(hdc: isize, x: i32, y: i32) {
-    // 標準的な矢印カーソルの輪郭 (少し大きめ)
-    let pts = [
-        Point { x, y },
-        Point { x, y: y + 24 },
-        Point { x: x + 6, y: y + 19 },
-        Point { x: x + 10, y: y + 27 },
-        Point { x: x + 13, y: y + 25 },
-        Point { x: x + 10, y: y + 17 },
-        Point { x: x + 16, y: y + 17 },
-    ];
-    unsafe {
-        let brush = CreateSolidBrush(0x00FFFFFF);
-        let pen = CreatePen(0, 2, 0x00000000);
-        let old_brush = SelectObject(hdc, brush);
-        let old_pen = SelectObject(hdc, pen);
-        Polygon(hdc, pts.as_ptr(), pts.len() as i32);
-        SelectObject(hdc, old_brush);
-        SelectObject(hdc, old_pen);
-        DeleteObject(brush);
-        DeleteObject(pen);
-    }
-}
-
 fn on_paint(hwnd: Hwnd) {
     let mut ps = PaintStruct {
         hdc: 0,
@@ -615,37 +603,18 @@ fn on_paint(hwnd: Hwnd) {
         DrawTextW(hdc, text.as_ptr(), (text.len() - 1) as i32, &mut trc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         SelectObject(hdc, old);
         DeleteObject(font);
-        // 自前カーソル
-        let st = state();
-        draw_cursor_arrow(hdc, st.cursor_x as i32, st.cursor_y as i32);
-        EndPaint(hwnd, &ps);
-    }
-}
-
-fn on_paint_stop(hwnd: Hwnd) {
-    let mut ps = PaintStruct {
-        hdc: 0,
-        f_erase: 0,
-        rc_paint: Rect::default(),
-        f_restore: 0,
-        f_inc_update: 0,
-        rgb_reserved: [0; 32],
-    };
-    unsafe {
-        let hdc = BeginPaint(hwnd, &mut ps);
-        let mut rc = Rect::default();
-        GetClientRect(hwnd, &mut rc);
-        let brush = CreateSolidBrush(0x000000C8); // 赤 (BGR)
-        FillRect(hdc, &rc, brush);
-        DeleteObject(brush);
-        SetBkMode(hdc, TRANSPARENT_BK);
+        // 緊急停止ボタン (右下・内蔵)
+        let mut sr = stop_rect();
+        let red = CreateSolidBrush(0x000000C8); // 赤 (BGR)
+        FillRect(hdc, &sr, red);
+        DeleteObject(red);
         SetTextColor(hdc, 0x00FFFFFF);
-        let font = CreateFontW(26, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 0, 0, wide("Segoe UI").as_ptr());
-        let old = SelectObject(hdc, font);
-        let text = wide("X");
-        DrawTextW(hdc, text.as_ptr(), (text.len() - 1) as i32, &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        SelectObject(hdc, old);
-        DeleteObject(font);
+        let font2 = CreateFontW(26, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 0, 0, wide("Segoe UI").as_ptr());
+        let old2 = SelectObject(hdc, font2);
+        let xtext = wide("X");
+        DrawTextW(hdc, xtext.as_ptr(), (xtext.len() - 1) as i32, &mut sr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        SelectObject(hdc, old2);
+        DeleteObject(font2);
         EndPaint(hwnd, &ps);
     }
 }
@@ -818,26 +787,6 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w: usize, l: isize) -> 
     }
 }
 
-unsafe extern "system" fn stop_wnd_proc(hwnd: Hwnd, msg: u32, w: usize, l: isize) -> Lresult {
-    match msg {
-        WM_TOUCH => {
-            // 緊急停止: 触れたら即終了
-            let _ = (w, l);
-            PostQuitMessage(0);
-            0
-        }
-        WM_LBUTTONDOWN => {
-            PostQuitMessage(0);
-            0
-        }
-        WM_PAINT => {
-            on_paint_stop(hwnd);
-            0
-        }
-        _ => DefWindowProcW(hwnd, msg, w, l),
-    }
-}
-
 fn main() {
     // 前回アップデートで残った .old を掃除
     if let Ok(exe) = std::env::current_exe() {
@@ -865,21 +814,6 @@ fn main() {
         };
         RegisterClassW(&wc);
 
-        let stop_class = wide("TouchCursorStopWnd");
-        let wc2 = WndClassW {
-            style: 0,
-            lpfn_wnd_proc: Some(stop_wnd_proc),
-            cb_cls_extra: 0,
-            cb_wnd_extra: 0,
-            h_instance: hinst,
-            h_icon: 0,
-            h_cursor: LoadCursorW(0, IDC_ARROW),
-            hbr_background: 0,
-            lpsz_menu_name: std::ptr::null(),
-            lpsz_class_name: stop_class.as_ptr(),
-        };
-        RegisterClassW(&wc2);
-
         let hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
             class_name.as_ptr(),
@@ -897,21 +831,6 @@ fn main() {
         if hwnd == 0 {
             return;
         }
-        let stop_hwnd = CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
-            stop_class.as_ptr(),
-            wide("touch-cursor-stop").as_ptr(),
-            WS_POPUP,
-            0,
-            0,
-            STOP_SIZE,
-            STOP_SIZE,
-            0,
-            0,
-            hinst,
-            std::ptr::null_mut(),
-        );
-        SetLayeredWindowAttributes(stop_hwnd, 0, 210, LWA_ALPHA);
 
         STATE = Some(State {
             mode: Mode::Hidden,
@@ -921,13 +840,9 @@ fn main() {
             session_moved: false,
             session_consumed: false,
             wheel_acc: 0.0,
-            cursor_x: 0.0,
-            cursor_y: 0.0,
             main_hwnd: hwnd,
-            stop_hwnd,
         });
         RegisterTouchWindow(hwnd, 0);
-        RegisterTouchWindow(stop_hwnd, 0);
         RegisterHotKey(hwnd, HOTKEY_TOGGLE, MOD_CONTROL | MOD_ALT, VK_P as u32);
         RegisterHotKey(hwnd, HOTKEY_QUIT, MOD_CONTROL | MOD_ALT, VK_Q as u32);
         let mut d = tray_data(hwnd);
