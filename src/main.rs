@@ -102,6 +102,7 @@ const TPM_BOTTOMALIGN: u32 = 0x0020;
 const MENU_TOGGLE: usize = 1001;
 const MENU_QUIT: usize = 1002;
 const MENU_UPDATE: usize = 1003;
+const MENU_CALIB: usize = 1004;
 
 const MB_OK: u32 = 0x0000_0000;
 const MB_OKCANCEL: u32 = 0x0000_0001;
@@ -327,6 +328,7 @@ extern "system" {
     fn DestroyMenu(menu: isize) -> i32;
     fn SetForegroundWindow(hwnd: Hwnd) -> i32;
     fn GetCursorPos(pt: *mut Point) -> i32;
+    fn ScreenToClient(hwnd: Hwnd, pt: *mut Point) -> i32;
     fn SetCursorPos(x: i32, y: i32) -> i32;
     fn WindowFromPoint(pt: Point) -> Hwnd;
     fn GetDesktopWindow() -> Hwnd;
@@ -358,6 +360,7 @@ extern "system" {
     fn CreateMutexW(attrs: *mut c_void, initial_owner: i32, name: *const u16) -> isize;
     fn CloseHandle(handle: isize) -> i32;
     fn GetLastError() -> u32;
+    fn GetModuleFileNameW(module: isize, buf: *mut u16, size: u32) -> u32;
 }
 
 const ERROR_ALREADY_EXISTS: u32 = 183;
@@ -397,6 +400,7 @@ extern "system" {
     ) -> isize;
     fn SelectObject(hdc: isize, obj: isize) -> isize;
     fn Polygon(hdc: isize, points: *const Point, count: i32) -> i32;
+    fn Ellipse(hdc: isize, x1: i32, y1: i32, x2: i32, y2: i32) -> i32;
     fn CreatePen(style: i32, width: i32, color: u32) -> isize;
     fn CreateRectRgn(x1: i32, y1: i32, x2: i32, y2: i32) -> isize;
     fn CombineRgn(dst: isize, src1: isize, src2: isize, mode: i32) -> i32;
@@ -427,6 +431,61 @@ const GAIN: f32 = 1.9;
 const TAP_MAX_MS: u64 = 600;
 const TAP_MAX_MOVE: f32 = 30.0;
 const LONGPRESS_MS: u64 = 500; // 長押し = 右クリック
+
+// ---------- 設定ファイル (exe と同じフォルダの <exe名>.ini) ----------
+fn settings_path() -> std::path::PathBuf {
+    let mut buf = vec![0u16; 1024];
+    let n = unsafe { GetModuleFileNameW(0, buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    buf.truncate(n);
+    let exe = String::from_utf16_lossy(&buf);
+    let mut p = std::path::PathBuf::from(exe);
+    p.set_extension("ini");
+    p
+}
+
+fn load_settings() {
+    let Ok(text) = std::fs::read_to_string(settings_path()) else {
+        return;
+    };
+    let st = state();
+    for line in text.lines() {
+        let Some((key, val)) = line.split_once('=') else {
+            continue;
+        };
+        match key.trim() {
+            "arb_window_ms" => {
+                if let Ok(v) = val.trim().parse::<u64>() {
+                    st.arb_window = v.clamp(150, 600);
+                }
+            }
+            "longpress_ms" => {
+                if let Ok(v) = val.trim().parse::<u64>() {
+                    st.longpress_ms = v.clamp(250, 1200);
+                }
+            }
+            "gain" => {
+                if let Ok(v) = val.trim().parse::<f32>() {
+                    st.gain = v.clamp(0.8, 3.5);
+                }
+            }
+            "tap_max_move_px" => {
+                if let Ok(v) = val.trim().parse::<f32>() {
+                    st.tap_max_move = v.clamp(10.0, 80.0);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn save_settings() {
+    let st = state();
+    let text = format!(
+        "arb_window_ms={}\nlongpress_ms={}\ngain={:.2}\ntap_max_move_px={:.0}\n",
+        st.arb_window, st.longpress_ms, st.gain, st.tap_max_move
+    );
+    let _ = std::fs::write(settings_path(), text);
+}
 const WHEEL_STEP_PX: f32 = 28.0;
 const SMOKE_ALPHA: u32 = 18; // 背景のα (ピクセル単位αでほぼ透明に)
 const STOP_SIZE: i32 = 64;
@@ -457,6 +516,10 @@ struct State {
     pending_click: bool, // 仲裁待ちのクリック (ダブルタップ判定のため保留中)
     pending_deadline: u64,
     drag_armed: bool, // ダブルタップの2回目セッション
+    arb_window: u64,   // クリック仲裁の保留時間 (ms, 設定)
+    longpress_ms: u64, // 長押し = 右クリックの時間 (ms, 設定)
+    gain: f32,         // カーソル移動の倍率 (設定)
+    tap_max_move: f32, // ドラッグ開始とみなす移動量 (px, 設定)
 
     dragging: bool,    // 左ボタンを押下中 (D&D)
     last_shape_check: u64,
@@ -787,6 +850,7 @@ fn tray_menu(hwnd: Hwnd) {
             Mode::Hidden => wide("パッドを表示"),
         };
         AppendMenuW(menu, 0, MENU_TOGGLE, toggle_label.as_ptr());
+        AppendMenuW(menu, 0, MENU_CALIB, wide("キャリブレーション").as_ptr());
         AppendMenuW(menu, 0, MENU_UPDATE, wide("アップデートを確認").as_ptr());
         AppendMenuW(menu, 0, MENU_QUIT, wide("終了").as_ptr());
         let mut pt = Point::default();
@@ -812,6 +876,7 @@ fn tray_menu(hwnd: Hwnd) {
                 };
                 set_mode(hwnd, next);
             }
+            MENU_CALIB => open_calibration(hwnd),
             MENU_UPDATE => check_update(hwnd),
             MENU_QUIT => {
                 DestroyWindow(hwnd);
@@ -928,7 +993,7 @@ fn contact_move(hwnd: Hwnd, id: u32, x: f32, y: f32) {
         let dx = x - c.x;
         let dy = y - c.y;
         c.moved += dx.abs() + dy.abs();
-        if c.moved > TAP_MAX_MOVE {
+        if c.moved > st.tap_max_move {
             st.session_moved = true;
         }
         c.x = x;
@@ -940,8 +1005,8 @@ fn contact_move(hwnd: Hwnd, id: u32, x: f32, y: f32) {
                 // - SetCursorPos はタッチ中にカーソルが隠れて見えなかった
                 // 絶対座標ならマウス入力扱いでカーソルが表示され続け、加速もない。
                 let (sw, sh) = unsafe { (GetSystemMetrics(0), GetSystemMetrics(1)) };
-                st.cursor_x = (st.cursor_x + dx * GAIN).clamp(0.0, (sw - 1) as f32);
-                st.cursor_y = (st.cursor_y + dy * GAIN).clamp(0.0, (sh - 1) as f32);
+                st.cursor_x = (st.cursor_x + dx * st.gain).clamp(0.0, (sw - 1) as f32);
+                st.cursor_y = (st.cursor_y + dy * st.gain).clamp(0.0, (sh - 1) as f32);
                 let nx = (st.cursor_x * 65535.0 / (sw - 1) as f32).round() as i32;
                 let ny = (st.cursor_y * 65535.0 / (sh - 1) as f32).round() as i32;
                 send_mouse(nx, ny, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE);
@@ -949,7 +1014,7 @@ fn contact_move(hwnd: Hwnd, id: u32, x: f32, y: f32) {
                 // ドラッグ開始は (a) ダブルタップの2回目を保持して動かす方式のみ
                 // ((b)「止めてから動く」は v0.7.4 で廃止。右クリックとの競合と
                 // 枠掴みのクセの原因だったため)
-                if !st.dragging && c.moved > TAP_MAX_MOVE && st.drag_armed {
+                if !st.dragging && c.moved > st.tap_max_move && st.drag_armed {
                     st.dragging = true;
                     clear_pending(hwnd); // ドラッグ確定: 保留中のクリックは捨てる
                     mouse_left(hwnd, true);
@@ -1003,7 +1068,7 @@ fn contact_up(hwnd: Hwnd, id: u32, now: u64) {
             // 即送りすると2回目の押下がダブルクリックに化けるため
             let st = state();
             st.pending_click = true;
-            st.pending_deadline = now + 300;
+            st.pending_deadline = now + st.arb_window;
             unsafe { SetTimer(hwnd, 2, 40, 0) };
         }
     }
@@ -1041,9 +1106,9 @@ fn on_timer(hwnd: Hwnd) {
         return;
     }
     if st.contacts.len() == 1 {
-        if now - st.session_start >= LONGPRESS_MS {
+        if now - st.session_start >= st.longpress_ms {
             let c = st.contacts.values().next().unwrap();
-            if c.moved <= TAP_MAX_MOVE {
+            if c.moved <= st.tap_max_move {
                 st.session_consumed = true;
                 // タップ→長押しは「クリックしてから右クリック」として先に確定
                 flush_pending_click(hwnd);
@@ -1373,6 +1438,442 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w: usize, l: isize) -> 
     }
 }
 
+// ---------- キャリブレーション ----------
+// 実際にタップ/ダブルタップ/長押し/ドラッグをやってもらい、指の実測で
+// 仲裁ウィンドウ・長押し時間・ドラッグ開始量を決める。結果は touch-cursor.ini。
+const WS_CAPTION: u32 = 0x00C0_0000;
+const WS_SYSMENU: u32 = 0x0008_0000;
+const SW_SHOW: i32 = 5;
+const WM_CLOSE: u32 = 0x0010;
+const PT_MOUSE: u32 = 4;
+const DT_LEFT: u32 = 0x0000;
+const DT_WORDBREAK: u32 = 0x0010;
+
+struct Calib {
+    main_hwnd: Hwnd,
+    step: u32, // 0 intro, 1 tap, 2 double-tap, 3 hold, 4 drag, 5 result
+    count: usize,
+    tracking: bool,
+    ignore_up: bool,
+    down_at: u64,
+    down_x: f32,
+    down_y: f32,
+    last_x: f32,
+    last_y: f32,
+    max_move: f32,  // 開始点からの最大変位 (直線距離)
+    accum: f32,     // |dx|+|dy| の積算 (本体の moved と同じ物差し)
+    tap_durs: Vec<u64>,
+    expect_second: bool,
+    first_up: u64,
+    skip_first: bool,
+    intervals: Vec<u64>,
+    holds: Vec<u64>,
+    // ドラッグ計測 (step 4): タップ→2回目保持ドラッグ
+    drag_phase: u32, // 0 = 1回目のタップ待ち, 1 = 2回目の保持中
+    drag_first_up: u64,
+    drag_intervals: Vec<u64>,
+    drag_drifts: Vec<f32>, // 2回目で「意図した移動」が始まるまでの積算移動量
+    drift_marked: bool,
+    new_arb: u64,
+    new_longpress: u64,
+    new_tap_move: f32,
+}
+
+static mut CALIB: Option<Calib> = None;
+static mut CALIB_HWND: Hwnd = 0;
+static mut CALIB_CLASS_DONE: bool = false;
+
+fn calib() -> &'static mut Calib {
+    unsafe { CALIB.as_mut().expect("calib") }
+}
+
+fn open_calibration(main: Hwnd) {
+    unsafe {
+        if CALIB_HWND != 0 {
+            SetForegroundWindow(CALIB_HWND);
+            return;
+        }
+        set_mode(main, Mode::Hidden);
+        CALIB = Some(Calib {
+            main_hwnd: main,
+            step: 0,
+            count: 0,
+            tracking: false,
+            ignore_up: false,
+            down_at: 0,
+            down_x: 0.0,
+            down_y: 0.0,
+            last_x: 0.0,
+            last_y: 0.0,
+            max_move: 0.0,
+            accum: 0.0,
+            tap_durs: Vec::new(),
+            expect_second: false,
+            first_up: 0,
+            skip_first: false,
+            intervals: Vec::new(),
+            holds: Vec::new(),
+            drag_phase: 0,
+            drag_first_up: 0,
+            drag_intervals: Vec::new(),
+            drag_drifts: Vec::new(),
+            drift_marked: false,
+            new_arb: state().arb_window,
+            new_longpress: state().longpress_ms,
+            new_tap_move: state().tap_max_move,
+        });
+        let hinst = GetModuleHandleW(std::ptr::null());
+        if !CALIB_CLASS_DONE {
+            CALIB_CLASS_DONE = true;
+            let wc = WndClassW {
+                style: 0,
+                lpfn_wnd_proc: Some(calib_wndproc),
+                cb_cls_extra: 0,
+                cb_wnd_extra: 0,
+                h_instance: hinst,
+                h_icon: 0,
+                h_cursor: LoadCursorW(0, IDC_ARROW),
+                hbr_background: 0,
+                lpsz_menu_name: std::ptr::null(),
+                lpsz_class_name: wide("TouchCursorCalib").as_ptr(),
+            };
+            RegisterClassW(&wc);
+        }
+        let (sw, sh) = (GetSystemMetrics(0), GetSystemMetrics(1));
+        let (w, h) = (820, 580);
+        let hwnd = CreateWindowExW(
+            0,
+            wide("TouchCursorCalib").as_ptr(),
+            wide("touch-cursor キャリブレーション").as_ptr(),
+            WS_CAPTION | WS_SYSMENU,
+            (sw - w) / 2,
+            (sh - h) / 2,
+            w,
+            h,
+            0,
+            0,
+            hinst,
+            std::ptr::null_mut(),
+        );
+        if hwnd == 0 {
+            CALIB = None;
+            set_mode(main, Mode::Pad);
+            return;
+        }
+        CALIB_HWND = hwnd;
+        ShowWindow(hwnd, SW_SHOW);
+        SetForegroundWindow(hwnd);
+    }
+}
+
+fn calib_finish_step(c: &mut Calib) {
+    // ステップ完了時の集計
+    match c.step {
+        2 => {
+            let mx = c.intervals.iter().max().copied().unwrap_or(300);
+            c.new_arb = (mx + 60).clamp(200, 500);
+        }
+        3 => {
+            let mn = c.holds.iter().min().copied().unwrap_or(500) as f32;
+            c.new_longpress = ((mn * 0.9) as u64).clamp(300, 900);
+        }
+        4 => {
+            // 仲裁ウィンドウはダブルタップとドラッグの間隔の大きい方に合わせる
+            if let Some(mx) = c.drag_intervals.iter().max().copied() {
+                c.new_arb = c.new_arb.max((mx + 60).clamp(200, 500));
+            }
+            let mx = c.drag_drifts.iter().copied().fold(0.0f32, f32::max);
+            c.new_tap_move = (mx + 12.0).clamp(15.0, 70.0);
+        }
+        _ => {}
+    }
+}
+
+fn calib_pointer(hwnd: Hwnd, msg: u32, w: usize) {
+    let pointer_id = (w & 0xFFFF) as u32;
+    let mut info = PointerInfo::default();
+    if unsafe { GetPointerInfo(pointer_id, &mut info) } == 0 {
+        return;
+    }
+    if info.pointer_type != PT_TOUCH && info.pointer_type != PT_MOUSE {
+        return;
+    }
+    let mut pt = info.pt_pixel;
+    unsafe { ScreenToClient(hwnd, &mut pt) };
+    let (x, y) = (pt.x as f32, pt.y as f32);
+    let now = unsafe { GetTickCount64() };
+    let c = calib();
+    match msg {
+        WM_POINTERDOWN => {
+            if c.step == 0 {
+                c.step = 1;
+                c.ignore_up = true;
+            } else if c.step == 5 {
+                // 保存ボタン
+                let mut rc = Rect::default();
+                unsafe { GetClientRect(hwnd, &mut rc) };
+                let (bw, bh) = (260, 64);
+                let (bx, by) = ((rc.right - bw) / 2, rc.bottom - bh - 28);
+                if (x as i32) >= bx && (x as i32) < bx + bw && (y as i32) >= by && (y as i32) < by + bh {
+                    let st = state();
+                    st.arb_window = c.new_arb;
+                    st.longpress_ms = c.new_longpress;
+                    st.tap_max_move = c.new_tap_move;
+                    save_settings();
+                    unsafe { DestroyWindow(hwnd) };
+                    return;
+                }
+            } else if c.step == 4 && c.drag_phase == 0 && c.drag_first_up != 0 && now - c.drag_first_up <= 800 {
+                // ドラッグ計測の2回目タッチ開始
+                c.drag_intervals.push(now - c.drag_first_up);
+                c.drag_phase = 1;
+                c.tracking = true;
+                c.down_at = now;
+                c.down_x = x;
+                c.down_y = y;
+                c.last_x = x;
+                c.last_y = y;
+                c.accum = 0.0;
+                c.drift_marked = false;
+            } else {
+                if c.step == 2 && c.expect_second && now - c.first_up <= 700 {
+                    c.intervals.push(now - c.first_up);
+                    c.count += 1;
+                    c.expect_second = false;
+                    c.skip_first = true;
+                    if c.count >= 3 {
+                        calib_finish_step(c);
+                        c.step = 3;
+                        c.count = 0;
+                    }
+                }
+                c.tracking = true;
+                c.down_at = now;
+                c.down_x = x;
+                c.down_y = y;
+                c.last_x = x;
+                c.last_y = y;
+                c.max_move = 0.0;
+                c.accum = 0.0;
+            }
+        }
+        WM_POINTERUPDATE => {
+            if c.tracking {
+                let dx = x - c.last_x;
+                let dy = y - c.last_y;
+                c.accum += dx.abs() + dy.abs();
+                c.last_x = x;
+                c.last_y = y;
+                let disp = ((x - c.down_x).powi(2) + (y - c.down_y).powi(2)).sqrt();
+                if disp > c.max_move {
+                    c.max_move = disp;
+                }
+                // ドラッグ計測: 直線で 60px 動いた時点の積算量 = 意図前のブレ
+                if c.step == 4 && c.drag_phase == 1 && !c.drift_marked && disp >= 60.0 {
+                    c.drift_marked = true;
+                    c.drag_drifts.push(c.accum);
+                }
+            }
+        }
+        WM_POINTERUP => {
+            if c.ignore_up {
+                c.ignore_up = false;
+                unsafe { InvalidateRect(hwnd, std::ptr::null(), 1) };
+                return;
+            }
+            if !c.tracking {
+                return;
+            }
+            c.tracking = false;
+            let dur = now - c.down_at;
+            let is_tap = dur <= 800 && c.max_move <= 80.0;
+            match c.step {
+                1 => {
+                    if is_tap {
+                        c.tap_durs.push(dur);
+                        c.count += 1;
+                        if c.count >= 3 {
+                            c.step = 2;
+                            c.count = 0;
+                            c.expect_second = false;
+                        }
+                    }
+                }
+                2 => {
+                    if is_tap {
+                        if c.skip_first {
+                            c.skip_first = false;
+                        } else {
+                            c.first_up = now;
+                            c.expect_second = true;
+                        }
+                    }
+                }
+                3 => {
+                    if (200..=2500).contains(&dur) && c.max_move <= 80.0 {
+                        c.holds.push(dur);
+                        c.count += 1;
+                        if c.count >= 3 {
+                            calib_finish_step(c);
+                            c.step = 4;
+                            c.count = 0;
+                            c.drag_phase = 0;
+                            c.drag_first_up = 0;
+                        }
+                    }
+                }
+                4 => {
+                    if c.drag_phase == 0 {
+                        if is_tap {
+                            c.drag_first_up = now;
+                        }
+                    } else {
+                        // 2回目を離した = 1回分完了 (ドラッグとして成立した分だけ)
+                        if c.drift_marked {
+                            c.count += 1;
+                            if c.count >= 3 {
+                                calib_finish_step(c);
+                                c.step = 5;
+                                c.count = 0;
+                            }
+                        }
+                        c.drag_phase = 0;
+                        c.drag_first_up = 0;
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    unsafe { InvalidateRect(hwnd, std::ptr::null(), 1) };
+}
+
+fn calib_text(hdc: isize, text: &str, rect: &mut Rect) {
+    let w = wide(text);
+    unsafe { DrawTextW(hdc, w.as_ptr(), (w.len() - 1) as i32, rect, DT_LEFT | DT_WORDBREAK) };
+}
+
+fn calib_paint(hwnd: Hwnd) {
+    unsafe {
+        let mut ps = PaintStruct {
+            hdc: 0,
+            f_erase: 0,
+            rc_paint: Rect::default(),
+            f_restore: 0,
+            f_inc_update: 0,
+            rgb_reserved: [0; 32],
+        };
+        let hdc = BeginPaint(hwnd, &mut ps);
+        let mut rc = Rect::default();
+        GetClientRect(hwnd, &mut rc);
+        let bg = CreateSolidBrush(0x002E2A28);
+        FillRect(hdc, &rc, bg);
+        DeleteObject(bg);
+        SetBkMode(hdc, 1); // TRANSPARENT
+        SetTextColor(hdc, 0x00F2F2F2);
+        let font_big = CreateFontW(34, 0, 0, 0, 600, 0, 0, 0, 0, 0, 0, 0, 0, wide("Yu Gothic UI").as_ptr());
+        let font_mid = CreateFontW(22, 0, 0, 0, 400, 0, 0, 0, 0, 0, 0, 0, 0, wide("Yu Gothic UI").as_ptr());
+        let c = calib();
+        let dots = |n: usize| -> String {
+            let mut s = String::new();
+            for i in 0..3 {
+                s.push(if i < n { '●' } else { '○' });
+            }
+            s
+        };
+        let (title, body): (String, String) = match c.step {
+            0 => (
+                "タッチのキャリブレーション".to_string(),
+                "これから、ふだん通りの操作を実際にやってもらいます。\nタップ / ダブルタップ / 長押し / ドラッグ（タップ→2回目を保持して動かす）の実測から、あなたの指に合うタイミングを決めます。\n\n画面をタップして開始。やめるときは右上の × 。".to_string(),
+            ),
+            1 => (
+                "1. タップしてください".to_string(),
+                format!("ふだん通りに 3 回タップ。\n\n{}", dots(c.count)),
+            ),
+            2 => (
+                "2. ダブルタップしてください".to_string(),
+                format!("ふだん通りの速さで 3 回。間隔を測って、クリックの仲裁ウィンドウを決めます。\n\n{}", dots(c.count)),
+            ),
+            3 => (
+                "3. 長押ししてください".to_string(),
+                format!("「右クリックしたい」と思ったところで離してください。3 回。\n\n{}", dots(c.count)),
+            ),
+            4 => (
+                "4. ドラッグしてください".to_string(),
+                format!("タップ → 2回目を押さえたまま横にドラッグ、を 3 回。\n2回目までの間隔と、掴み始めるまでの指のブレを測ります。\n\n{}", dots(c.count)),
+            ),
+            _ => {
+                let tap_avg = if c.tap_durs.is_empty() { 0 } else { c.tap_durs.iter().sum::<u64>() / c.tap_durs.len() as u64 };
+                let iv_max = c.intervals.iter().max().copied().unwrap_or(0);
+                let div_max = c.drag_intervals.iter().max().copied().unwrap_or(0);
+                let hold_min = c.holds.iter().min().copied().unwrap_or(0);
+                (
+                    "結果".to_string(),
+                    format!(
+                        "ダブルタップ間隔: 最大 {iv_max}ms / ドラッグの2回目まで: 最大 {div_max}ms\n→ クリック仲裁ウィンドウ: {}ms\n\n長押し: 最短 {hold_min}ms\n→ 長押し判定: {}ms\n\nドラッグ開始のブレ実測 → ドラッグ開始量: {:.0}px\n\n（参考）タップ時間: 平均 {tap_avg}ms",
+                        c.new_arb, c.new_longpress, c.new_tap_move
+                    ),
+                )
+            }
+        };
+        let old = SelectObject(hdc, font_big);
+        let mut r1 = Rect { left: 44, top: 36, right: rc.right - 44, bottom: 110 };
+        calib_text(hdc, &title, &mut r1);
+        SelectObject(hdc, font_mid);
+        let mut r2 = Rect { left: 44, top: 120, right: rc.right - 44, bottom: rc.bottom - 120 };
+        calib_text(hdc, &body, &mut r2);
+        SelectObject(hdc, old);
+        DeleteObject(font_big);
+        DeleteObject(font_mid);
+        if c.step == 5 {
+            let (bw, bh) = (260, 64);
+            let (bx, by) = ((rc.right - bw) / 2, rc.bottom - bh - 28);
+            let btn = Rect { left: bx, top: by, right: bx + bw, bottom: by + bh };
+            let brush = CreateSolidBrush(0x000080FF);
+            FillRect(hdc, &btn, brush);
+            DeleteObject(brush);
+            let f = CreateFontW(24, 0, 0, 0, 600, 0, 0, 0, 0, 0, 0, 0, 0, wide("Yu Gothic UI").as_ptr());
+            let o2 = SelectObject(hdc, f);
+            SetTextColor(hdc, 0x00FFFFFF);
+            let mut rb = btn;
+            calib_text(hdc, "      保存して閉じる", &mut rb);
+            SelectObject(hdc, o2);
+            DeleteObject(f);
+        }
+        EndPaint(hwnd, &ps);
+    }
+}
+
+unsafe extern "system" fn calib_wndproc(hwnd: Hwnd, msg: u32, w: usize, l: isize) -> Lresult {
+    match msg {
+        WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP => {
+            calib_pointer(hwnd, msg, w);
+            0
+        }
+        WM_PAINT => {
+            calib_paint(hwnd);
+            0
+        }
+        WM_CLOSE => {
+            unsafe { DestroyWindow(hwnd) };
+            0
+        }
+        WM_DESTROY => {
+            let main = unsafe { CALIB.as_ref().map(|c| c.main_hwnd).unwrap_or(0) };
+            unsafe {
+                CALIB_HWND = 0;
+                CALIB = None;
+            }
+            if main != 0 {
+                set_mode(main, Mode::Pad);
+            }
+            0
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, w, l) },
+    }
+}
+
 fn main() {
     if !acquire_instance_lock() {
         return; // 既に起動している
@@ -1436,6 +1937,10 @@ fn main() {
             pending_click: false,
             pending_deadline: 0,
             drag_armed: false,
+            arb_window: 300,
+            longpress_ms: LONGPRESS_MS,
+            gain: GAIN,
+            tap_max_move: TAP_MAX_MOVE,
 
             dragging: false,
             last_shape_check: 0,
@@ -1461,6 +1966,7 @@ fn main() {
                 st.icon_upd = st.icon_on;
             }
         }
+        load_settings();
         RegisterHotKey(hwnd, HOTKEY_TOGGLE, MOD_CONTROL | MOD_ALT, VK_P as u32);
         RegisterHotKey(hwnd, HOTKEY_QUIT, MOD_CONTROL | MOD_ALT, VK_Q as u32);
         let mut d = tray_data(hwnd);
