@@ -189,6 +189,8 @@ extern "system" {
     fn SetProcessDpiAwarenessContext(ctx: isize) -> i32;
     fn GetTickCount64() -> u64;
     fn Sleep(ms: u32);
+    fn SetTimer(hwnd: Hwnd, id: usize, elapse: u32, proc: isize) -> usize;
+    fn KillTimer(hwnd: Hwnd, id: usize) -> i32;
 }
 
 #[link(name = "gdi32")]
@@ -228,8 +230,9 @@ fn wide(s: &str) -> Vec<u16> {
 
 // ---------- 設定 ----------
 const GAIN: f32 = 1.9; // カーソル移動の倍率
-const TAP_MAX_MS: u64 = 350; // タップとみなす最大の接触時間
-const TAP_MAX_MOVE: f32 = 14.0; // タップとみなす最大の移動量(px)
+const TAP_MAX_MS: u64 = 600; // タップとみなす最大の接触時間
+const TAP_MAX_MOVE: f32 = 30.0; // タップとみなす最大の移動量(px)
+const LONGPRESS_MS: u64 = 800; // パッドモードで長押し→ボタンモードに戻る
 const WHEEL_STEP_PX: f32 = 28.0; // 2本指スクロール: この移動量で1ノッチ
 const BUTTON_SIZE: i32 = 76;
 const ALPHA_PAD: u8 = 46; // フルスクリーン時の濃さ (薄いスモーク)
@@ -256,6 +259,7 @@ struct State {
     session_max_contacts: usize,
     session_start: u64,
     session_moved: bool,
+    session_consumed: bool, // 長押し発火済みのセッションはタップ判定しない
     wheel_acc: f32,
     button_down_since: u64,
     hwnd: Hwnd,
@@ -361,9 +365,12 @@ fn on_touch(hwnd: Hwnd, count: usize, handle: isize) {
                 st.session_start = now;
                 st.session_max_contacts = 0;
                 st.session_moved = false;
+                st.session_consumed = false;
                 st.wheel_acc = 0.0;
                 if st.mode == Mode::Button {
                     st.button_down_since = now;
+                } else {
+                    unsafe { SetTimer(hwnd, 1, 100, 0) };
                 }
             }
             st.contacts.insert(
@@ -414,6 +421,10 @@ fn on_touch(hwnd: Hwnd, count: usize, handle: isize) {
             if !st.contacts.is_empty() {
                 continue;
             }
+            unsafe { KillTimer(hwnd, 1) };
+            if st.session_consumed {
+                continue;
+            }
             // セッション終了 → タップ判定
             let held = now - st.session_start;
             let maxc = st.session_max_contacts;
@@ -441,6 +452,22 @@ fn on_touch(hwnd: Hwnd, count: usize, handle: isize) {
     }
 }
 
+// ---------- 長押し検出 (タイマー) ----------
+fn on_timer(hwnd: Hwnd) {
+    let now = unsafe { GetTickCount64() };
+    let st = state();
+    if st.mode != Mode::Pad || st.session_consumed {
+        return;
+    }
+    if st.contacts.len() == 1 && now - st.session_start >= LONGPRESS_MS {
+        let c = st.contacts.values().next().unwrap();
+        if c.moved <= TAP_MAX_MOVE {
+            st.session_consumed = true;
+            set_mode(hwnd, Mode::Button);
+        }
+    }
+}
+
 // ---------- 描画 ----------
 fn on_paint(hwnd: Hwnd) {
     let mut ps = PaintStruct {
@@ -456,13 +483,38 @@ fn on_paint(hwnd: Hwnd) {
         let mut rc = Rect::default();
         GetClientRect(hwnd, &mut rc);
         let (color, label): (u32, &str) = match state().mode {
-            Mode::Pad => (0x00202020, ""),
+            Mode::Pad => (0x00202020, "長押し or 3本指タップで戻る"),
             Mode::Button => (0x00B85C38, "PAD"), // 濃いオレンジ系 (BGR)
         };
         let brush = CreateSolidBrush(color);
         FillRect(hdc, &rc, brush);
         DeleteObject(brush);
-        if !label.is_empty() {
+        if state().mode == Mode::Pad {
+            // パッドモード: 下端中央に薄くヒントを出す
+            SetBkMode(hdc, TRANSPARENT_BK);
+            SetTextColor(hdc, 0x00909090);
+            let font = CreateFontW(
+                16, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 0, 0, wide("Segoe UI").as_ptr(),
+            );
+            let old = SelectObject(hdc, font);
+            let text = wide(label);
+            let mut trc = Rect {
+                left: rc.left,
+                top: rc.bottom - 44,
+                right: rc.right,
+                bottom: rc.bottom - 8,
+            };
+            DrawTextW(
+                hdc,
+                text.as_ptr(),
+                (text.len() - 1) as i32,
+                &mut trc,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+            SelectObject(hdc, old);
+            DeleteObject(font);
+        }
+        if state().mode == Mode::Button {
             SetBkMode(hdc, TRANSPARENT_BK);
             SetTextColor(hdc, 0x00FFFFFF);
             let font = CreateFontW(
@@ -511,7 +563,10 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w: usize, l: isize) -> 
             }
             0
         }
-        WM_TIMER => 0,
+        WM_TIMER => {
+            on_timer(hwnd);
+            0
+        }
         WM_DESTROY => {
             UnregisterHotKey(hwnd, HOTKEY_TOGGLE);
             UnregisterHotKey(hwnd, HOTKEY_QUIT);
@@ -564,6 +619,7 @@ fn main() {
             session_max_contacts: 0,
             session_start: 0,
             session_moved: false,
+            session_consumed: false,
             wheel_acc: 0.0,
             button_down_since: 0,
             hwnd,
