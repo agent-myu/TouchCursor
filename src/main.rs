@@ -103,6 +103,29 @@ struct Rect {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct PointerTouchInfo {
+    pointer_info: PointerInfo,
+    touch_flags: u32,
+    touch_mask: u32,
+    rc_contact: Rect,
+    rc_contact_raw: Rect,
+    orientation: u32,
+    pressure: u32,
+}
+
+const POINTER_FLAG_INRANGE: u32 = 0x0000_0002;
+const POINTER_FLAG_INCONTACT: u32 = 0x0000_0004;
+const POINTER_FLAG_PRIMARY: u32 = 0x0000_2000;
+const POINTER_FLAG_DOWN: u32 = 0x0001_0000;
+const POINTER_FLAG_UP: u32 = 0x0004_0000;
+const TOUCH_MASK_CONTACTAREA: u32 = 0x0000_0001;
+const TOUCH_MASK_PRESSURE: u32 = 0x0000_0004;
+const TOUCH_FEEDBACK_NONE: u32 = 3;
+
+static mut TOUCH_INJ_OK: bool = false;
+
+#[repr(C)]
 struct Msg {
     hwnd: Hwnd,
     message: u32,
@@ -259,6 +282,8 @@ extern "system" {
     fn GetSystemMetrics(index: i32) -> i32;
     fn SetLayeredWindowAttributes(hwnd: Hwnd, key: u32, alpha: u8, flags: u32) -> i32;
     fn GetPointerInfo(pointer_id: u32, info: *mut PointerInfo) -> i32;
+    fn InitializeTouchInjection(max_count: u32, mode: u32) -> i32;
+    fn InjectTouchInput(count: u32, info: *const PointerTouchInfo) -> i32;
     fn SendInput(count: u32, inputs: *const Input, size: i32) -> u32;
     fn LoadCursorW(instance: Hinstance, name: usize) -> isize;
     fn LoadIconW(instance: Hinstance, name: usize) -> isize;
@@ -477,6 +502,46 @@ fn mouse_left(hwnd: Hwnd, down: bool) {
     apply_hole(hwnd, true);
     send_mouse(0, 0, 0, if down { MOUSEEVENTF_LEFTDOWN } else { MOUSEEVENTF_LEFTUP });
     unsafe { Sleep(10) };
+}
+
+/// タップは「タッチ」として注入する。OS が本物のタップと見なせば
+/// テキスト欄で仮想キーボードが立ち上がる。注入点はカーソル位置で、
+/// 常駐の穴を通して下のアプリへ届く。失敗時はマウスクリックに落とす。
+fn touch_tap(hwnd: Hwnd) {
+    if !unsafe { TOUCH_INJ_OK } {
+        click(hwnd, false);
+        return;
+    }
+    apply_hole(hwnd, true);
+    let st = state();
+    let pt = Point {
+        x: st.cursor_x.round() as i32,
+        y: st.cursor_y.round() as i32,
+    };
+    let mk = |flags: u32| PointerTouchInfo {
+        pointer_info: PointerInfo {
+            pointer_type: PT_TOUCH,
+            pointer_id: 777,
+            pointer_flags: flags,
+            pt_pixel: pt,
+            ..Default::default()
+        },
+        touch_flags: 0,
+        touch_mask: TOUCH_MASK_CONTACTAREA | TOUCH_MASK_PRESSURE,
+        rc_contact: Rect { left: pt.x - 4, top: pt.y - 4, right: pt.x + 4, bottom: pt.y + 4 },
+        rc_contact_raw: Rect { left: pt.x - 4, top: pt.y - 4, right: pt.x + 4, bottom: pt.y + 4 },
+        orientation: 90,
+        pressure: 512,
+    };
+    let down = mk(POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_PRIMARY | POINTER_FLAG_DOWN);
+    let ok = unsafe { InjectTouchInput(1, &down) };
+    if ok == 0 {
+        click(hwnd, false);
+        return;
+    }
+    unsafe { Sleep(40) };
+    let up = mk(POINTER_FLAG_PRIMARY | POINTER_FLAG_UP);
+    unsafe { InjectTouchInput(1, &up) };
 }
 
 /// クリックはカーソル周りの常駐の穴を通して下のアプリへ届ける。
@@ -775,7 +840,7 @@ fn contact_up(hwnd: Hwnd, id: u32, now: u64) {
         && !st.session_moved
         && st.session_max_contacts == 1
     {
-        click(hwnd, false);
+        touch_tap(hwnd);
         state().last_tap_end = now;
     }
 }
@@ -1100,6 +1165,9 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w: usize, l: isize) -> 
 fn main() {
     if !acquire_instance_lock() {
         return; // 既に起動している
+    }
+    unsafe {
+        TOUCH_INJ_OK = InitializeTouchInjection(10, TOUCH_FEEDBACK_NONE) != 0;
     }
     // 前回アップデートで残った .old を掃除
     if let Ok(exe) = std::env::current_exe() {
