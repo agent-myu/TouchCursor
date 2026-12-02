@@ -454,7 +454,8 @@ struct State {
     wheel_acc: f32,
     cursor_x: f32,
     cursor_y: f32,
-    last_tap_end: u64,
+    pending_click: bool, // 仲裁待ちのクリック (ダブルタップ判定のため保留中)
+    pending_deadline: u64,
     drag_armed: bool, // ダブルタップの2回目セッション
 
     dragging: bool,    // 左ボタンを押下中 (D&D)
@@ -897,17 +898,23 @@ fn contact_down(hwnd: Hwnd, id: u32, x: f32, y: f32, now: u64) {
         st.session_moved = false;
         st.session_consumed = false;
         st.wheel_acc = 0.0;
-        st.drag_armed = st.mode == Mode::Pad && now.saturating_sub(st.last_tap_end) <= 350;
+        st.drag_armed = st.mode == Mode::Pad && st.pending_click;
         st.dragging = false;
         unsafe { SetTimer(hwnd, 1, 80, 0) };
         // 枠・タイトルバーの上での (a) 2回目タッチは、その場で即押下して掴む
-        // (動き出してから押下すると位置がずれて細い枠を外すため)
+        // (動き出してから押下すると位置がずれて細い枠を外すため)。
+        // 保留中のクリックは送らずに捨てる (送るとダブルクリックになる)
         if st.drag_armed && is_grab_ht(nc_hit_at_cursor()) {
             st.dragging = true;
+            clear_pending(hwnd);
             mouse_left(hwnd, true);
         }
     }
     st.contacts.insert(id, Contact { x, y, moved: 0.0 });
+    // 2本指になったらスクロール操作なので、保留中のクリックは確定させる
+    if st.contacts.len() == 2 {
+        flush_pending_click(hwnd);
+    }
     let n = st.contacts.len();
     if n > st.session_max_contacts {
         st.session_max_contacts = n;
@@ -944,6 +951,7 @@ fn contact_move(hwnd: Hwnd, id: u32, x: f32, y: f32) {
                 // 枠掴みのクセの原因だったため)
                 if !st.dragging && c.moved > TAP_MAX_MOVE && st.drag_armed {
                     st.dragging = true;
+                    clear_pending(hwnd); // ドラッグ確定: 保留中のクリックは捨てる
                     mouse_left(hwnd, true);
                 }
             } else if n == 2 {
@@ -983,8 +991,45 @@ fn contact_up(hwnd: Hwnd, id: u32, now: u64) {
         && !st.session_moved
         && st.session_max_contacts == 1
     {
+        if st.drag_armed {
+            // 2回目もタップだった = ダブルクリックとして2回まとめて送る
+            // (1回目を保留していたので、ここで初めて両方届く)
+            clear_pending(hwnd);
+            click(hwnd, false);
+            click(hwnd, false);
+        } else {
+            // クリックは即送らず 300ms 保留し、ダブルタップ (ドラッグ/ダブル
+            // クリック) か単独クリックかを仲裁する (タッチパッドと同じ方式)。
+            // 即送りすると2回目の押下がダブルクリックに化けるため
+            let st = state();
+            st.pending_click = true;
+            st.pending_deadline = now + 300;
+            unsafe { SetTimer(hwnd, 2, 40, 0) };
+        }
+    }
+}
+
+// ---------- クリック仲裁 ----------
+fn clear_pending(hwnd: Hwnd) {
+    let st = state();
+    st.pending_click = false;
+    unsafe { KillTimer(hwnd, 2) };
+}
+
+fn flush_pending_click(hwnd: Hwnd) {
+    if state().pending_click {
+        clear_pending(hwnd);
         click(hwnd, false);
-        state().last_tap_end = now;
+    }
+}
+
+fn on_click_timer(hwnd: Hwnd) {
+    let now = unsafe { GetTickCount64() };
+    let st = state();
+    if st.pending_click && now >= st.pending_deadline {
+        flush_pending_click(hwnd);
+    } else if !st.pending_click {
+        unsafe { KillTimer(hwnd, 2) };
     }
 }
 
@@ -1000,6 +1045,8 @@ fn on_timer(hwnd: Hwnd) {
             let c = st.contacts.values().next().unwrap();
             if c.moved <= TAP_MAX_MOVE {
                 st.session_consumed = true;
+                // タップ→長押しは「クリックしてから右クリック」として先に確定
+                flush_pending_click(hwnd);
                 click(hwnd, true);
             }
         }
@@ -1307,7 +1354,11 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w: usize, l: isize) -> 
             0
         }
         WM_TIMER => {
-            on_timer(hwnd);
+            if w == 2 {
+                on_click_timer(hwnd);
+            } else {
+                on_timer(hwnd);
+            }
             0
         }
         WM_DESTROY => {
@@ -1382,7 +1433,8 @@ fn main() {
             wheel_acc: 0.0,
             cursor_x: 0.0,
             cursor_y: 0.0,
-            last_tap_end: 0,
+            pending_click: false,
+            pending_deadline: 0,
             drag_armed: false,
 
             dragging: false,
