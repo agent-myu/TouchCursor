@@ -959,6 +959,13 @@ fn contact_down(hwnd: Hwnd, id: u32, x: f32, y: f32, now: u64) {
     }
     let st = state();
     if st.contacts.is_empty() {
+        // 実カーソル位置で自前座標を再同期する。何か (OS のタッチ→マウス
+        // 変換など) が実カーソルだけ動かしていた場合、古い座標から絶対移動
+        // するとカーソルが昔の位置へ吸い戻されるため
+        let mut pt = Point::default();
+        unsafe { GetCursorPos(&mut pt) };
+        st.cursor_x = pt.x as f32;
+        st.cursor_y = pt.y as f32;
         st.session_start = now;
         st.session_max_contacts = 0;
         st.session_moved = false;
