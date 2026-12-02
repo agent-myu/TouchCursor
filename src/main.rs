@@ -329,6 +329,7 @@ extern "system" {
     fn GetCursorPos(pt: *mut Point) -> i32;
     fn SetCursorPos(x: i32, y: i32) -> i32;
     fn WindowFromPoint(pt: Point) -> Hwnd;
+    fn GetDesktopWindow() -> Hwnd;
     fn SendMessageTimeoutW(hwnd: Hwnd, msg: u32, w: usize, l: isize, flags: u32, timeout: u32, result: *mut usize) -> isize;
     fn SetCursor(hcursor: isize) -> isize;
     fn SetWindowRgn(hwnd: Hwnd, rgn: isize, redraw: i32) -> i32;
@@ -677,6 +678,66 @@ fn is_grab_ht(ht: isize) -> bool {
     ht == HTCAPTION || (HTLEFT..=HTBOTTOMRIGHT).contains(&ht)
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Guid {
+    d1: u32,
+    d2: u16,
+    d3: u16,
+    d4: [u8; 8],
+}
+
+// タッチキーボード表示用の COM (UIHostNoLaunch / ITipInvocation)
+const CLSID_UIHOST_NO_LAUNCH: Guid = Guid {
+    d1: 0x4CE576FA,
+    d2: 0x83DC,
+    d3: 0x4F88,
+    d4: [0x95, 0x1C, 0x9D, 0x07, 0x82, 0xB4, 0xE3, 0x76],
+};
+const IID_ITIP_INVOCATION: Guid = Guid {
+    d1: 0x37C994E7,
+    d2: 0x432B,
+    d3: 0x4834,
+    d4: [0xA2, 0xF7, 0xDC, 0xE1, 0xF1, 0x3B, 0x83, 0x4B],
+};
+
+#[link(name = "ole32")]
+extern "system" {
+    fn CoInitializeEx(reserved: *mut c_void, coinit: u32) -> i32;
+    fn CoCreateInstance(clsid: *const Guid, outer: *mut c_void, ctx: u32, iid: *const Guid, out: *mut *mut c_void) -> i32;
+    fn CoUninitialize();
+}
+
+/// 仮想キーボードを開く。TabTip.exe を起動するだけでは Windows 11 で
+/// 表示されないことがあるため、ITipInvocation::Toggle で表示させる。
+/// COM は TabTip プロセスが居ないと「クラス未登録」になるので先に起動する。
+fn toggle_touch_keyboard() {
+    let _ = std::process::Command::new(
+        "C:\\Program Files\\Common Files\\microsoft shared\\ink\\TabTip.exe",
+    )
+    .spawn();
+    unsafe {
+        Sleep(300);
+        let hr = CoInitializeEx(std::ptr::null_mut(), 0x2); // APARTMENTTHREADED
+        let should_uninit = hr == 0 || hr == 1;
+        let mut obj: *mut c_void = std::ptr::null_mut();
+        // CLSCTX_LOCAL_SERVER | CLSCTX_INPROC_HANDLER
+        let hr2 = CoCreateInstance(&CLSID_UIHOST_NO_LAUNCH, std::ptr::null_mut(), 0x4 | 0x10, &IID_ITIP_INVOCATION, &mut obj);
+        if hr2 == 0 && !obj.is_null() {
+            let vtbl = *(obj as *const *const usize);
+            let toggle: extern "system" fn(*mut c_void, Hwnd) -> i32 =
+                std::mem::transmute(*vtbl.add(3));
+            toggle(obj, GetDesktopWindow());
+            let release: extern "system" fn(*mut c_void) -> u32 =
+                std::mem::transmute(*vtbl.add(2));
+            release(obj);
+        }
+        if should_uninit {
+            CoUninitialize();
+        }
+    }
+}
+
 /// キーボードボタン (画面右下、終了ボタンの左隣)。オーバーレイ内蔵。
 fn kb_rect() -> Rect {
     let sr = stop_rect();
@@ -824,11 +885,8 @@ fn contact_down(hwnd: Hwnd, id: u32, x: f32, y: f32, now: u64) {
         // (パッドが出たままだとキーへのタッチも横取りしてしまうため)
         let kr = kb_rect();
         if x >= kr.left as f32 && x < kr.right as f32 && y >= kr.top as f32 && y < kr.bottom as f32 {
-            let _ = std::process::Command::new(
-                "C:\\Program Files\\Common Files\\microsoft shared\\ink\\TabTip.exe",
-            )
-            .spawn();
             set_mode(hwnd, Mode::Hidden);
+            toggle_touch_keyboard();
             return;
         }
     }
