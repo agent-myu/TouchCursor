@@ -8,6 +8,9 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::os::windows::process::CommandExt;
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 type Hwnd = isize;
 type Hinstance = isize;
@@ -476,7 +479,10 @@ fn apply_hole(hwnd: Hwnd, force: bool) {
     unsafe {
         let (sw, sh) = (GetSystemMetrics(0), GetSystemMetrics(1));
         let full = CreateRectRgn(0, 0, sw, sh);
-        let hole = CreateRectRgn(cx - 5, cy - 5, cx + 5, cy + 5);
+        // 穴は大きめ (64x64)。小さいと追随の遅れや座標の丸めで本物の
+        // カーソル位置が穴の外に出て、下のアプリにホバーや枠判定が
+        // 届かなくなる。指の位置とは無関係の場所なので大きくて困らない。
+        let hole = CreateRectRgn(cx - 32, cy - 32, cx + 32, cy + 32);
         CombineRgn(full, full, hole, RGN_DIFF);
         DeleteObject(hole);
         SetWindowRgn(hwnd, full, 1); // リージョンの所有権は OS へ移る
@@ -671,23 +677,15 @@ fn is_grab_ht(ht: isize) -> bool {
     ht == HTCAPTION || (HTLEFT..=HTBOTTOMRIGHT).contains(&ht)
 }
 
-/// 枠・タイトルバー上ではカーソル形状をこちらで変える。
-fn update_cursor_shape() {
-    let st = state();
-    let now = unsafe { GetTickCount64() };
-    if now - st.last_shape_check < 50 {
-        return;
+/// キーボードボタン (画面右下、終了ボタンの左隣)。オーバーレイ内蔵。
+fn kb_rect() -> Rect {
+    let sr = stop_rect();
+    Rect {
+        left: sr.left - STOP_SIZE - 12,
+        top: sr.top,
+        right: sr.left - 12,
+        bottom: sr.bottom,
     }
-    st.last_shape_check = now;
-    let idc = match nc_hit_at_cursor() {
-        HTLEFT | HTRIGHT => IDC_SIZEWE,
-        HTTOP | HTBOTTOM => IDC_SIZENS,
-        HTTOPLEFT | HTBOTTOMRIGHT => IDC_SIZENWSE,
-        HTTOPRIGHT | HTBOTTOMLEFT => IDC_SIZENESW,
-        HTCAPTION => IDC_SIZEALL,
-        _ => IDC_ARROW,
-    };
-    unsafe { SetCursor(LoadCursorW(0, idc)) };
 }
 
 // ---------- トレイアイコン ----------
@@ -822,6 +820,17 @@ fn contact_down(hwnd: Hwnd, id: u32, x: f32, y: f32, now: u64) {
             unsafe { PostQuitMessage(0) };
             return;
         }
+        // キーボードボタン: 仮想キーボードを開いてパッドを隠す
+        // (パッドが出たままだとキーへのタッチも横取りしてしまうため)
+        let kr = kb_rect();
+        if x >= kr.left as f32 && x < kr.right as f32 && y >= kr.top as f32 && y < kr.bottom as f32 {
+            let _ = std::process::Command::new(
+                "C:\\Program Files\\Common Files\\microsoft shared\\ink\\TabTip.exe",
+            )
+            .spawn();
+            set_mode(hwnd, Mode::Hidden);
+            return;
+        }
     }
     let st = state();
     if st.contacts.is_empty() {
@@ -867,7 +876,6 @@ fn contact_move(hwnd: Hwnd, id: u32, x: f32, y: f32) {
                 let ny = (st.cursor_y * 65535.0 / (sh - 1) as f32).round() as i32;
                 send_mouse(nx, ny, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE);
                 apply_hole(hwnd, false); // 穴をカーソルに追随させる (ホバー/ホイール用)
-                update_cursor_shape(); // 枠上ではリサイズ矢印に変える
                 // ドラッグ開始: (a) ダブルタップの2回目を保持して動かす、または
                 // (b) 「動かさずに」350ms 止めてから動き出す (hold_ready, on_timer で立てる)。
                 // 移動の途中で止まった場合は hold_ready が立たないので、
@@ -913,7 +921,7 @@ fn contact_up(hwnd: Hwnd, id: u32, now: u64) {
         && !st.session_moved
         && st.session_max_contacts == 1
     {
-        touch_tap(hwnd);
+        click(hwnd, false);
         state().last_tap_end = now;
     }
 }
@@ -926,7 +934,6 @@ fn on_timer(hwnd: Hwnd) {
         return;
     }
     if st.contacts.len() == 1 {
-        update_cursor_shape(); // 止まっている間も最終位置で形状を確定させる
         // 動かさず 350ms 止めたら「この後の移動はドラッグ」の合図を立てる
         if !st.session_moved && now - st.session_start >= 350 {
             st.hold_ready = true;
@@ -992,7 +999,7 @@ fn render_overlay(hwnd: Hwnd) {
         SetTextColor(mem_dc, 0x00B0B0B0);
         let font = CreateFontW(16, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 3, 0, wide("Segoe UI").as_ptr());
         let old_font = SelectObject(mem_dc, font);
-        let text = wide("タップ=クリック / 長押し=右クリック / 右下の赤ボタン=終了");
+        let text = wide("タップ=クリック / 長押し=右クリック / 右下: キーボード・終了ボタン");
         let mut trc = Rect { left: 0, top: sh - 44, right: sw, bottom: sh - 8 };
         DrawTextW(mem_dc, text.as_ptr(), (text.len() - 1) as i32, &mut trc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         SelectObject(mem_dc, old_font);
@@ -1010,6 +1017,24 @@ fn render_overlay(hwnd: Hwnd) {
         DrawTextW(mem_dc, xtext.as_ptr(), (xtext.len() - 1) as i32, &mut sr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         SelectObject(mem_dc, old_font2);
         DeleteObject(font2);
+
+        // キーボードボタン (終了ボタンの左隣): 濃いグレー地にキーの絵
+        let kr = kb_rect();
+        let kgray = CreateSolidBrush(0x00404040);
+        FillRect(mem_dc, &kr, kgray);
+        DeleteObject(kgray);
+        let kwhite = CreateSolidBrush(0x00FFFFFF);
+        for row in 0..2 {
+            for col in 0..4 {
+                let kx = kr.left + 10 + col * 12;
+                let ky = kr.top + 12 + row * 12;
+                let key = Rect { left: kx, top: ky, right: kx + 8, bottom: ky + 8 };
+                FillRect(mem_dc, &key, kwhite);
+            }
+        }
+        let space = Rect { left: kr.left + 16, top: kr.top + 40, right: kr.right - 16, bottom: kr.top + 48 };
+        FillRect(mem_dc, &space, kwhite);
+        DeleteObject(kwhite);
 
         // α修正: GDI が描いたピクセルはα=0になっているので不透明に直す
         // (スモーク部分は SMOKE_ALPHA で埋めてあるので対象外)
@@ -1077,6 +1102,7 @@ fn check_update(hwnd: Hwnd) {
             "%{url_effective}",
             "https://github.com/agent-myu/touch-cursor/releases/latest",
         ])
+        .creation_flags(CREATE_NO_WINDOW)
         .output();
     let final_url = match out {
         Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
@@ -1123,6 +1149,7 @@ fn check_update(hwnd: Hwnd) {
     let zip = dir.join("touch-cursor.zip");
     let dl = std::process::Command::new("curl.exe")
         .args(["-fsSL", "-o", zip.to_str().unwrap_or(""), &url])
+        .creation_flags(CREATE_NO_WINDOW)
         .output();
     match dl {
         Ok(o) if o.status.success() => {}
@@ -1139,6 +1166,7 @@ fn check_update(hwnd: Hwnd) {
     }
     let ex = std::process::Command::new("tar.exe")
         .args(["-xf", zip.to_str().unwrap_or(""), "-C", dir.to_str().unwrap_or("")])
+        .creation_flags(CREATE_NO_WINDOW)
         .status();
     if !matches!(ex, Ok(s) if s.success()) {
         refresh_tray_icon(hwnd);
@@ -1245,9 +1273,8 @@ fn main() {
     if !acquire_instance_lock() {
         return; // 既に起動している
     }
-    unsafe {
-        TOUCH_INJ_OK = InitializeTouchInjection(10, TOUCH_FEEDBACK_NONE) != 0;
-    }
+    // 合成タッチ注入 (InjectTouchInput) は仮想キーボードを起動できなかった
+    // (v0.5.0 で実験し不採用)。タップはマウス注入に戻してある。
     // 前回アップデートで残った .old を掃除
     if let Ok(exe) = std::env::current_exe() {
         let old = exe.with_extension("old");
