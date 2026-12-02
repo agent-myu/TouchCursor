@@ -520,6 +520,9 @@ struct State {
     longpress_ms: u64, // 長押し = 右クリックの時間 (ms, 設定)
     gain: f32,         // カーソル移動の倍率 (設定)
     tap_max_move: f32, // ドラッグ開始とみなす移動量 (px, 設定)
+    deadzone: bool,    // 2回目タッチの微小移動を無視している間
+    dead_dx: f32,      // デッドゾーン中に溜めた移動量
+    dead_dy: f32,
 
     dragging: bool,    // 左ボタンを押下中 (D&D)
     last_shape_check: u64,
@@ -965,6 +968,11 @@ fn contact_down(hwnd: Hwnd, id: u32, x: f32, y: f32, now: u64) {
         st.wheel_acc = 0.0;
         st.drag_armed = st.mode == Mode::Pad && st.pending_click;
         st.dragging = false;
+        // 2回目タッチにはデッドゾーンを付ける: キャリブレーションで測った
+        // 範囲の微小移動は無視し、超えたら溜めた分をまとめて反映する
+        st.deadzone = st.drag_armed;
+        st.dead_dx = 0.0;
+        st.dead_dy = 0.0;
         unsafe { SetTimer(hwnd, 1, 80, 0) };
         // 枠・タイトルバーの上での (a) 2回目タッチは、その場で即押下して掴む
         // (動き出してから押下すると位置がずれて細い枠を外すため)。
@@ -978,6 +986,7 @@ fn contact_down(hwnd: Hwnd, id: u32, x: f32, y: f32, now: u64) {
     st.contacts.insert(id, Contact { x, y, moved: 0.0 });
     // 2本指になったらスクロール操作なので、保留中のクリックは確定させる
     if st.contacts.len() == 2 {
+        st.deadzone = false;
         flush_pending_click(hwnd);
     }
     let n = st.contacts.len();
@@ -1000,24 +1009,44 @@ fn contact_move(hwnd: Hwnd, id: u32, x: f32, y: f32) {
         c.y = y;
         if st.mode == Mode::Pad && !st.session_consumed {
             if n == 1 {
-                // 位置は自前で小数部まで積算し、SendInput の絶対座標で注入する。
-                // - 相対 SendInput はポインタ加速+丸めで感触が崩れた
-                // - SetCursorPos はタッチ中にカーソルが隠れて見えなかった
-                // 絶対座標ならマウス入力扱いでカーソルが表示され続け、加速もない。
-                let (sw, sh) = unsafe { (GetSystemMetrics(0), GetSystemMetrics(1)) };
-                st.cursor_x = (st.cursor_x + dx * st.gain).clamp(0.0, (sw - 1) as f32);
-                st.cursor_y = (st.cursor_y + dy * st.gain).clamp(0.0, (sh - 1) as f32);
-                let nx = (st.cursor_x * 65535.0 / (sw - 1) as f32).round() as i32;
-                let ny = (st.cursor_y * 65535.0 / (sh - 1) as f32).round() as i32;
-                send_mouse(nx, ny, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE);
-                apply_hole(hwnd, false); // 穴をカーソルに追随させる (ホバー/ホイール用)
-                // ドラッグ開始は (a) ダブルタップの2回目を保持して動かす方式のみ
-                // ((b)「止めてから動く」は v0.7.4 で廃止。右クリックとの競合と
-                // 枠掴みのクセの原因だったため)
-                if !st.dragging && c.moved > st.tap_max_move && st.drag_armed {
-                    st.dragging = true;
-                    clear_pending(hwnd); // ドラッグ確定: 保留中のクリックは捨てる
-                    mouse_left(hwnd, true);
+                // デッドゾーン (2回目タッチ): キャリブレーションで決めた閾値
+                // までは微小移動を無視してカーソルを動かさない。超えたら
+                // 溜めた分をまとめて反映する (掴む位置がズレない)
+                let (edx, edy, do_move) = if st.deadzone {
+                    st.dead_dx += dx;
+                    st.dead_dy += dy;
+                    if c.moved > st.tap_max_move {
+                        let p = (st.dead_dx, st.dead_dy);
+                        st.deadzone = false;
+                        st.dead_dx = 0.0;
+                        st.dead_dy = 0.0;
+                        (p.0, p.1, true)
+                    } else {
+                        (0.0, 0.0, false)
+                    }
+                } else {
+                    (dx, dy, true)
+                };
+                if do_move {
+                    // 位置は自前で小数部まで積算し、SendInput の絶対座標で注入する。
+                    // - 相対 SendInput はポインタ加速+丸めで感触が崩れた
+                    // - SetCursorPos はタッチ中にカーソルが隠れて見えなかった
+                    // 絶対座標ならマウス入力扱いでカーソルが表示され続け、加速もない。
+                    let (sw, sh) = unsafe { (GetSystemMetrics(0), GetSystemMetrics(1)) };
+                    st.cursor_x = (st.cursor_x + edx * st.gain).clamp(0.0, (sw - 1) as f32);
+                    st.cursor_y = (st.cursor_y + edy * st.gain).clamp(0.0, (sh - 1) as f32);
+                    let nx = (st.cursor_x * 65535.0 / (sw - 1) as f32).round() as i32;
+                    let ny = (st.cursor_y * 65535.0 / (sh - 1) as f32).round() as i32;
+                    send_mouse(nx, ny, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE);
+                    apply_hole(hwnd, false); // 穴をカーソルに追随させる (ホバー/ホイール用)
+                    // ドラッグ開始は (a) ダブルタップの2回目を保持して動かす方式のみ
+                    // ((b)「止めてから動く」は v0.7.4 で廃止。右クリックとの競合と
+                    // 枠掴みのクセの原因だったため)
+                    if !st.dragging && c.moved > st.tap_max_move && st.drag_armed {
+                        st.dragging = true;
+                        clear_pending(hwnd); // ドラッグ確定: 保留中のクリックは捨てる
+                        mouse_left(hwnd, true);
+                    }
                 }
             } else if n == 2 {
                 st.wheel_acc += dy / 2.0;
@@ -1041,6 +1070,9 @@ fn contact_up(hwnd: Hwnd, id: u32, now: u64) {
         return;
     }
     unsafe { KillTimer(hwnd, 1) };
+    st.deadzone = false;
+    st.dead_dx = 0.0;
+    st.dead_dy = 0.0;
     if st.dragging {
         // D&D 終了: 左ボタンを解放
         st.dragging = false;
@@ -1941,6 +1973,9 @@ fn main() {
             longpress_ms: LONGPRESS_MS,
             gain: GAIN,
             tap_max_move: TAP_MAX_MOVE,
+            deadzone: false,
+            dead_dx: 0.0,
+            dead_dy: 0.0,
 
             dragging: false,
             last_shape_check: 0,
