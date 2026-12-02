@@ -3,7 +3,7 @@
 // - トレイアイコン常駐、タップでパッド表示/隠す
 // - パッド: ドラッグ=相対カーソル移動(自前カーソル描画+実カーソル同期)
 //           タップ=左クリック / 長押し=右クリック / 2本指上下=ホイール
-// - 右下の緊急停止ボタン / Ctrl+Alt+Q = 完全終了
+// - Ctrl+Alt+Q = 完全終了
 // - トレイのメニューから手動アップデート確認
 
 use std::collections::HashMap;
@@ -474,7 +474,7 @@ fn save_settings() {
 }
 const WHEEL_STEP_PX: f32 = 28.0;
 const SMOKE_ALPHA: u32 = 18; // 背景のα (ピクセル単位αでほぼ透明に)
-const STOP_SIZE: i32 = 64;
+const BTN_SIZE: i32 = 64;
 
 // ---------- 状態 ----------
 #[derive(Clone, Copy, PartialEq)]
@@ -544,12 +544,12 @@ fn apply_hole(hwnd: Hwnd, force: bool) {
     }
 }
 
-/// 緊急停止エリア (画面右下)。オーバーレイ内蔵。
-fn stop_rect() -> Rect {
+/// ボタンエリア (画面右下)。オーバーレイ内蔵。
+fn btn_rect() -> Rect {
     let (sw, sh) = unsafe { (GetSystemMetrics(0), GetSystemMetrics(1)) };
     Rect {
-        left: sw - STOP_SIZE - 12,
-        top: sh - STOP_SIZE - 60,
+        left: sw - BTN_SIZE - 12,
+        top: sh - BTN_SIZE - 60,
         right: sw - 12,
         bottom: sh - 60,
     }
@@ -762,15 +762,9 @@ fn toggle_touch_keyboard() {
     }
 }
 
-/// キーボードボタン (画面右下、終了ボタンの左隣)。オーバーレイ内蔵。
+/// キーボードボタン (画面右下)。オーバーレイ内蔵。
 fn kb_rect() -> Rect {
-    let sr = stop_rect();
-    Rect {
-        left: sr.left - STOP_SIZE - 12,
-        top: sr.top,
-        right: sr.left - 12,
-        bottom: sr.bottom,
-    }
+    btn_rect()
 }
 
 // ---------- トレイアイコン ----------
@@ -807,7 +801,7 @@ fn tray_menu(hwnd: Hwnd) {
         let menu = CreatePopupMenu();
         // 先頭に現行バージョンを表示する (押せない項目)。
         // パッドの表示/非表示はメニューから外した (ホットキーと
-        // 緊急停止ボタンで足りるため)
+        // トレイアイコンの左クリックで足りるため)
         let ver_label = wide(&format!("touch-cursor v{}", env!("CARGO_PKG_VERSION")));
         AppendMenuW(menu, 0x0003, 0, ver_label.as_ptr()); // MF_DISABLED | MF_GRAYED
         AppendMenuW(menu, 0x0800, 0, std::ptr::null()); // セパレータ
@@ -894,13 +888,7 @@ fn on_pointer(hwnd: Hwnd, msg: u32, w: usize) {
 }
 
 fn contact_down(hwnd: Hwnd, id: u32, x: f32, y: f32, now: u64) {
-    // 緊急停止エリアに触れたら即終了
     if state().mode == Mode::Pad {
-        let sr = stop_rect();
-        if x >= sr.left as f32 && x < sr.right as f32 && y >= sr.top as f32 && y < sr.bottom as f32 {
-            unsafe { PostQuitMessage(0) };
-            return;
-        }
         // キーボードボタン: 仮想キーボードを開いてパッドを隠す
         // (パッドが出たままだとキーへのタッチも横取りしてしまうため)
         let kr = kb_rect();
@@ -1137,7 +1125,7 @@ fn on_timer(hwnd: Hwnd) {
 }
 
 // ---------- 描画 (ピクセル単位α) ----------
-// 背景はほぼ透明、ヒントと緊急停止ボタンだけ不透明に描く。
+// 背景はほぼ透明、ヒントとキーボードボタンだけ不透明に描く。
 // 定数αの全面スモークだと画面全体が暗くなるため、この方式にする。
 fn render_overlay(hwnd: Hwnd) {
     unsafe {
@@ -1182,26 +1170,13 @@ fn render_overlay(hwnd: Hwnd) {
         SetTextColor(mem_dc, 0x00B0B0B0);
         let font = CreateFontW(16, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 3, 0, wide("Segoe UI").as_ptr());
         let old_font = SelectObject(mem_dc, font);
-        let text = wide("タップ=クリック / 長押し=右クリック / 右下: キーボード・終了ボタン");
+        let text = wide("タップ=クリック / 長押し=右クリック / 右下: キーボードボタン");
         let mut trc = Rect { left: 0, top: sh - 44, right: sw, bottom: sh - 8 };
         DrawTextW(mem_dc, text.as_ptr(), (text.len() - 1) as i32, &mut trc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         SelectObject(mem_dc, old_font);
         DeleteObject(font);
 
-        // 緊急停止ボタン (右下)
-        let mut sr = stop_rect();
-        let red = CreateSolidBrush(0x000000C8); // 赤 (BGR)
-        FillRect(mem_dc, &sr, red);
-        DeleteObject(red);
-        SetTextColor(mem_dc, 0x00FFFFFF);
-        let font2 = CreateFontW(26, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 3, 0, wide("Segoe UI").as_ptr());
-        let old_font2 = SelectObject(mem_dc, font2);
-        let xtext = wide("X");
-        DrawTextW(mem_dc, xtext.as_ptr(), (xtext.len() - 1) as i32, &mut sr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        SelectObject(mem_dc, old_font2);
-        DeleteObject(font2);
-
-        // キーボードボタン (終了ボタンの左隣): 濃いグレー地にキーの絵
+        // キーボードボタン (右下): 濃いグレー地にキーの絵
         let kr = kb_rect();
         let kgray = CreateSolidBrush(0x00404040);
         FillRect(mem_dc, &kr, kgray);
