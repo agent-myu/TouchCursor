@@ -69,6 +69,7 @@ const DT_SINGLELINE: u32 = 0x0000_0020;
 const TRANSPARENT_BK: i32 = 1;
 
 const NIM_ADD: u32 = 0;
+const NIM_MODIFY: u32 = 1;
 const NIM_DELETE: u32 = 2;
 const NIF_MESSAGE: u32 = 0x0000_0001;
 const NIF_ICON: u32 = 0x0000_0002;
@@ -261,6 +262,7 @@ extern "system" {
     fn SendInput(count: u32, inputs: *const Input, size: i32) -> u32;
     fn LoadCursorW(instance: Hinstance, name: usize) -> isize;
     fn LoadIconW(instance: Hinstance, name: usize) -> isize;
+    fn CreateIconFromResourceEx(res: *const u8, size: u32, is_icon: i32, version: u32, cx: i32, cy: i32, flags: u32) -> isize;
     fn RegisterHotKey(hwnd: Hwnd, id: i32, mods: u32, vk: u32) -> i32;
     fn UnregisterHotKey(hwnd: Hwnd, id: i32) -> i32;
     fn InvalidateRect(hwnd: Hwnd, rect: *const Rect, erase: i32) -> i32;
@@ -406,6 +408,9 @@ struct State {
     dragging: bool,    // 左ボタンを押下中 (D&D)
     hole_cx: i32,      // 常駐の穴 (ホバー用) の中心
     hole_cy: i32,
+    icon_on: isize,
+    icon_off: isize,
+    icon_upd: isize,
     main_hwnd: Hwnd,
 }
 
@@ -487,6 +492,66 @@ fn click(hwnd: Hwnd, right: bool) {
     send_mouse(0, 0, 0, up);
 }
 
+// ---------- アイコン ----------
+// 状態別アイコン (オン=オレンジ / オフ=グレー / 更新中=青)
+static ICON_ON: &[u8] = include_bytes!("../assets/icon.ico");
+static ICON_OFF: &[u8] = include_bytes!("../assets/icon-off.ico");
+static ICON_UPD: &[u8] = include_bytes!("../assets/icon-updating.ico");
+
+/// .ico バイト列から一番大きいエントリを選んで HICON 化する。
+fn load_ico(data: &[u8]) -> isize {
+    if data.len() < 6 {
+        return 0;
+    }
+    let count = u16::from_le_bytes([data[4], data[5]]) as usize;
+    let mut best: Option<(u32, usize, usize)> = None;
+    for i in 0..count {
+        let e = 6 + i * 16;
+        if e + 16 > data.len() {
+            break;
+        }
+        let w = if data[e] == 0 { 256 } else { data[e] as u32 };
+        let size = u32::from_le_bytes([data[e + 8], data[e + 9], data[e + 10], data[e + 11]]) as usize;
+        let off = u32::from_le_bytes([data[e + 12], data[e + 13], data[e + 14], data[e + 15]]) as usize;
+        if off + size <= data.len() && best.map_or(true, |(bw, _, _)| w > bw) {
+            best = Some((w, off, size));
+        }
+    }
+    let Some((_, off, size)) = best else { return 0 };
+    unsafe { CreateIconFromResourceEx(data.as_ptr().add(off), size as u32, 1, 0x0003_0000, 0, 0, 0) }
+}
+
+/// 現在のモードに合ったトレイアイコンのハンドル。
+fn tray_icon_handle() -> isize {
+    unsafe {
+        if STATE.is_some() {
+            let st = state();
+            match st.mode {
+                Mode::Pad => st.icon_on,
+                Mode::Hidden => st.icon_off,
+            }
+        } else {
+            LoadIconW(0, IDI_APPLICATION)
+        }
+    }
+}
+
+/// トレイアイコンの絵だけ差し替える。
+fn tray_modify_icon(hwnd: Hwnd, hicon: isize) {
+    if hicon == 0 {
+        return;
+    }
+    let mut nid = tray_data(hwnd);
+    nid.flags = NIF_ICON;
+    nid.hicon = hicon;
+    unsafe { Shell_NotifyIconW(NIM_MODIFY, &mut nid) };
+}
+
+/// 現在のモードに合ったトレイアイコンへ戻す。
+fn refresh_tray_icon(hwnd: Hwnd) {
+    tray_modify_icon(hwnd, tray_icon_handle());
+}
+
 // ---------- トレイアイコン ----------
 fn tray_data(hwnd: Hwnd) -> NotifyIconDataW {
     let mut tip = [0u16; 128];
@@ -501,7 +566,7 @@ fn tray_data(hwnd: Hwnd) -> NotifyIconDataW {
         flags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
         callback_message: WM_TRAYICON,
         _pad1: 0,
-        hicon: unsafe { LoadIconW(0, IDI_APPLICATION) },
+        hicon: tray_icon_handle(),
         sz_tip: tip,
         dw_state: 0,
         dw_state_mask: 0,
@@ -585,6 +650,7 @@ fn set_mode(hwnd: Hwnd, mode: Mode) {
             }
         }
     }
+    refresh_tray_icon(hwnd);
 }
 
 // ---------- ポインタ処理 (パッド) ----------
@@ -843,6 +909,7 @@ fn curl_err(prefix: &str, out: &std::process::Output) -> String {
 }
 
 fn check_update(hwnd: Hwnd) {
+    tray_modify_icon(hwnd, state().icon_upd); // 確認中は青アイコン
     let current = env!("CARGO_PKG_VERSION");
     // GitHub API は使わない (レート制限回避)。
     // releases/latest のリダイレクト先 URL 末尾が最新タグ。
@@ -859,10 +926,12 @@ fn check_update(hwnd: Hwnd) {
     let final_url = match out {
         Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
         Ok(o) => {
+            refresh_tray_icon(hwnd);
             msgbox(hwnd, &curl_err("アップデート情報を取得できませんでした", &o), MB_OK);
             return;
         }
         Err(e) => {
+            refresh_tray_icon(hwnd);
             msgbox(hwnd, &format!("curl.exe を起動できませんでした: {}", e), MB_OK);
             return;
         }
@@ -870,11 +939,13 @@ fn check_update(hwnd: Hwnd) {
     let tag = match final_url.rsplit("/tag/").next() {
         Some(t) if t.starts_with('v') => t.to_string(),
         _ => {
+            refresh_tray_icon(hwnd);
             msgbox(hwnd, "最新版のタグを読み取れませんでした", MB_OK);
             return;
         }
     };
     if parse_version(&tag) <= parse_version(current) {
+        refresh_tray_icon(hwnd);
         msgbox(hwnd, &format!("最新版です (v{})", current), MB_OK);
         return;
     }
@@ -888,6 +959,7 @@ fn check_update(hwnd: Hwnd) {
         MB_OKCANCEL,
     ) != IDOK
     {
+        refresh_tray_icon(hwnd);
         return;
     }
     let dir = std::env::temp_dir().join("touch-cursor-update");
@@ -900,10 +972,12 @@ fn check_update(hwnd: Hwnd) {
     match dl {
         Ok(o) if o.status.success() => {}
         Ok(o) => {
+            refresh_tray_icon(hwnd);
             msgbox(hwnd, &curl_err("ダウンロードに失敗しました", &o), MB_OK);
             return;
         }
         Err(e) => {
+            refresh_tray_icon(hwnd);
             msgbox(hwnd, &format!("curl.exe を起動できませんでした: {}", e), MB_OK);
             return;
         }
@@ -912,6 +986,7 @@ fn check_update(hwnd: Hwnd) {
         .args(["-xf", zip.to_str().unwrap_or(""), "-C", dir.to_str().unwrap_or("")])
         .status();
     if !matches!(ex, Ok(s) if s.success()) {
+        refresh_tray_icon(hwnd);
         msgbox(hwnd, "展開に失敗しました", MB_OK);
         return;
     }
@@ -923,11 +998,13 @@ fn check_update(hwnd: Hwnd) {
     let old_exe = cur_exe.with_extension("old");
     let _ = std::fs::remove_file(&old_exe);
     if std::fs::rename(&cur_exe, &old_exe).is_err() {
+        refresh_tray_icon(hwnd);
         msgbox(hwnd, "exe の差し替えに失敗しました", MB_OK);
         return;
     }
     if std::fs::copy(&new_exe, &cur_exe).is_err() {
         let _ = std::fs::rename(&old_exe, &cur_exe);
+        refresh_tray_icon(hwnd);
         msgbox(hwnd, "exe の差し替えに失敗しました", MB_OK);
         return;
     }
@@ -1031,7 +1108,7 @@ fn main() {
             cb_cls_extra: 0,
             cb_wnd_extra: 0,
             h_instance: hinst,
-            h_icon: 0,
+            h_icon: load_ico(ICON_ON),
             h_cursor: LoadCursorW(0, IDC_ARROW),
             hbr_background: 0,
             lpsz_menu_name: std::ptr::null(),
@@ -1072,8 +1149,26 @@ fn main() {
             dragging: false,
             hole_cx: -10000,
             hole_cy: -10000,
+            icon_on: 0,
+            icon_off: 0,
+            icon_upd: 0,
             main_hwnd: hwnd,
         });
+        {
+            let st = state();
+            st.icon_on = load_ico(ICON_ON);
+            st.icon_off = load_ico(ICON_OFF);
+            st.icon_upd = load_ico(ICON_UPD);
+            if st.icon_on == 0 {
+                st.icon_on = unsafe { LoadIconW(0, IDI_APPLICATION) };
+            }
+            if st.icon_off == 0 {
+                st.icon_off = st.icon_on;
+            }
+            if st.icon_upd == 0 {
+                st.icon_upd = st.icon_on;
+            }
+        }
         RegisterHotKey(hwnd, HOTKEY_TOGGLE, MOD_CONTROL | MOD_ALT, VK_P as u32);
         RegisterHotKey(hwnd, HOTKEY_QUIT, MOD_CONTROL | MOD_ALT, VK_Q as u32);
         let mut d = tray_data(hwnd);
