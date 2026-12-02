@@ -24,6 +24,25 @@ const WM_POINTERDOWN: u32 = 0x0246;
 const WM_POINTERUP: u32 = 0x0247;
 const PT_TOUCH: u32 = 2;
 const WM_HOTKEY: u32 = 0x0312;
+const WM_NCHITTEST: u32 = 0x0084;
+const SMTO_ABORTIFHUNG: u32 = 0x0002;
+// WM_NCHITTEST の戻り値
+const HTCLIENT: isize = 1;
+const HTCAPTION: isize = 2;
+const HTLEFT: isize = 10;
+const HTRIGHT: isize = 11;
+const HTTOP: isize = 12;
+const HTTOPLEFT: isize = 13;
+const HTTOPRIGHT: isize = 14;
+const HTBOTTOM: isize = 15;
+const HTBOTTOMLEFT: isize = 16;
+const HTBOTTOMRIGHT: isize = 17;
+// システムカーソル
+const IDC_SIZEWE: usize = 32644;
+const IDC_SIZENS: usize = 32645;
+const IDC_SIZEALL: usize = 32646;
+const IDC_SIZENWSE: usize = 32642;
+const IDC_SIZENESW: usize = 32643;
 const WM_TIMER: u32 = 0x0113;
 const WM_TRAYICON: u32 = 0x0401;
 
@@ -306,6 +325,9 @@ extern "system" {
     fn SetForegroundWindow(hwnd: Hwnd) -> i32;
     fn GetCursorPos(pt: *mut Point) -> i32;
     fn SetCursorPos(x: i32, y: i32) -> i32;
+    fn WindowFromPoint(pt: Point) -> Hwnd;
+    fn SendMessageTimeoutW(hwnd: Hwnd, msg: u32, w: usize, l: isize, flags: u32, timeout: u32, result: *mut usize) -> isize;
+    fn SetCursor(hcursor: isize) -> isize;
     fn SetWindowRgn(hwnd: Hwnd, rgn: isize, redraw: i32) -> i32;
     fn MessageBoxW(hwnd: Hwnd, text: *const u16, caption: *const u16, typ: u32) -> i32;
     fn DrawTextW(hdc: isize, text: *const u16, count: i32, rect: *mut Rect, format: u32) -> i32;
@@ -432,6 +454,7 @@ struct State {
     drag_armed: bool, // ダブルタップの2回目セッション
     hold_ready: bool, // 動かさず 350ms 止めた (この後の移動はドラッグになる)
     dragging: bool,    // 左ボタンを押下中 (D&D)
+    last_shape_check: u64,
     hole_cx: i32,      // 常駐の穴 (ホバー用) の中心
     hole_cy: i32,
     icon_on: isize,
@@ -618,6 +641,55 @@ fn refresh_tray_icon(hwnd: Hwnd) {
     tray_modify_icon(hwnd, tray_icon_handle());
 }
 
+// ---------- 枠の判定とカーソル形状 ----------
+// カーソル下のウィンドウに WM_NCHITTEST を直接問い合わせる。
+// (カーソル形状が変わらない = 通常のマウス経路では枠判定が届いていない
+//  可能性が高いので、問い合わせはこちらから行く)
+fn nc_hit_at_cursor() -> isize {
+    let st = state();
+    let pt = Point {
+        x: st.cursor_x.round() as i32,
+        y: st.cursor_y.round() as i32,
+    };
+    unsafe {
+        let hwnd = WindowFromPoint(pt);
+        if hwnd == 0 || hwnd == st.main_hwnd {
+            return 0;
+        }
+        let lparam = ((pt.y as isize & 0xFFFF) << 16) | (pt.x as isize & 0xFFFF);
+        let mut res: usize = 0;
+        let ok = SendMessageTimeoutW(hwnd, WM_NCHITTEST, 0, lparam, SMTO_ABORTIFHUNG, 50, &mut res);
+        if ok == 0 {
+            0
+        } else {
+            res as isize
+        }
+    }
+}
+
+fn is_grab_ht(ht: isize) -> bool {
+    ht == HTCAPTION || (HTLEFT..=HTBOTTOMRIGHT).contains(&ht)
+}
+
+/// 枠・タイトルバー上ではカーソル形状をこちらで変える。
+fn update_cursor_shape() {
+    let st = state();
+    let now = unsafe { GetTickCount64() };
+    if now - st.last_shape_check < 50 {
+        return;
+    }
+    st.last_shape_check = now;
+    let idc = match nc_hit_at_cursor() {
+        HTLEFT | HTRIGHT => IDC_SIZEWE,
+        HTTOP | HTBOTTOM => IDC_SIZENS,
+        HTTOPLEFT | HTBOTTOMRIGHT => IDC_SIZENWSE,
+        HTTOPRIGHT | HTBOTTOMLEFT => IDC_SIZENESW,
+        HTCAPTION => IDC_SIZEALL,
+        _ => IDC_ARROW,
+    };
+    unsafe { SetCursor(LoadCursorW(0, idc)) };
+}
+
 // ---------- トレイアイコン ----------
 fn tray_data(hwnd: Hwnd) -> NotifyIconDataW {
     let mut tip = [0u16; 128];
@@ -795,6 +867,7 @@ fn contact_move(hwnd: Hwnd, id: u32, x: f32, y: f32) {
                 let ny = (st.cursor_y * 65535.0 / (sh - 1) as f32).round() as i32;
                 send_mouse(nx, ny, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE);
                 apply_hole(hwnd, false); // 穴をカーソルに追随させる (ホバー/ホイール用)
+                update_cursor_shape(); // 枠上ではリサイズ矢印に変える
                 // ドラッグ開始: (a) ダブルタップの2回目を保持して動かす、または
                 // (b) 「動かさずに」350ms 止めてから動き出す (hold_ready, on_timer で立てる)。
                 // 移動の途中で止まった場合は hold_ready が立たないので、
@@ -853,9 +926,15 @@ fn on_timer(hwnd: Hwnd) {
         return;
     }
     if st.contacts.len() == 1 {
+        update_cursor_shape(); // 止まっている間も最終位置で形状を確定させる
         // 動かさず 350ms 止めたら「この後の移動はドラッグ」の合図を立てる
         if !st.session_moved && now - st.session_start >= 350 {
             st.hold_ready = true;
+            // 枠・タイトルバーの上なら、その場で即押下して掴む (位置がずれない)
+            if !st.dragging && is_grab_ht(nc_hit_at_cursor()) {
+                st.dragging = true;
+                mouse_left(hwnd, true);
+            }
         }
         if now - st.session_start >= LONGPRESS_MS {
             let c = st.contacts.values().next().unwrap();
@@ -1227,6 +1306,7 @@ fn main() {
             drag_armed: false,
             hold_ready: false,
             dragging: false,
+            last_shape_check: 0,
             hole_cx: -10000,
             hole_cy: -10000,
             icon_on: 0,
