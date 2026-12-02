@@ -19,6 +19,11 @@ jobs:
       - name: Build
         run: cargo build --release
 
+      - name: Package (zip, so browsers don't block the download)
+        shell: pwsh
+        run: |
+          Compress-Archive -Path target/release/touch-cursor.exe -DestinationPath touch-cursor.zip
+
       - name: Create or update release
         shell: pwsh
         env:
@@ -29,7 +34,7 @@ jobs:
           } else {
             $tag = "v0.1.0"
           }
-          gh release create $tag target/release/touch-cursor.exe --title "touch-cursor $tag" --notes "touch-cursor release ($tag)" 2>$null
+          gh release create $tag touch-cursor.zip --title "touch-cursor $tag" --notes "touch-cursor release ($tag). Download touch-cursor.zip and extract it." 2>$null
           if ($LASTEXITCODE -ne 0) {
-            gh release upload $tag target/release/touch-cursor.exe --clobber
+            gh release upload $tag touch-cursor.zip --clobber
           }
