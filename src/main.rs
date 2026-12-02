@@ -27,19 +27,6 @@ const WM_POINTERDOWN: u32 = 0x0246;
 const WM_POINTERUP: u32 = 0x0247;
 const PT_TOUCH: u32 = 2;
 const WM_HOTKEY: u32 = 0x0312;
-const WM_NCHITTEST: u32 = 0x0084;
-const SMTO_ABORTIFHUNG: u32 = 0x0002;
-// WM_NCHITTEST の戻り値
-const HTCLIENT: isize = 1;
-const HTCAPTION: isize = 2;
-const HTLEFT: isize = 10;
-const HTRIGHT: isize = 11;
-const HTTOP: isize = 12;
-const HTTOPLEFT: isize = 13;
-const HTTOPRIGHT: isize = 14;
-const HTBOTTOM: isize = 15;
-const HTBOTTOMLEFT: isize = 16;
-const HTBOTTOMRIGHT: isize = 17;
 // システムカーソル
 const IDC_SIZEWE: usize = 32644;
 const IDC_SIZENS: usize = 32645;
@@ -716,36 +703,6 @@ fn refresh_tray_icon(hwnd: Hwnd) {
     tray_modify_icon(hwnd, tray_icon_handle());
 }
 
-// ---------- 枠の判定とカーソル形状 ----------
-// カーソル下のウィンドウに WM_NCHITTEST を直接問い合わせる。
-// (カーソル形状が変わらない = 通常のマウス経路では枠判定が届いていない
-//  可能性が高いので、問い合わせはこちらから行く)
-fn nc_hit_at_cursor() -> isize {
-    let st = state();
-    let pt = Point {
-        x: st.cursor_x.round() as i32,
-        y: st.cursor_y.round() as i32,
-    };
-    unsafe {
-        let hwnd = WindowFromPoint(pt);
-        if hwnd == 0 || hwnd == st.main_hwnd {
-            return 0;
-        }
-        let lparam = ((pt.y as isize & 0xFFFF) << 16) | (pt.x as isize & 0xFFFF);
-        let mut res: usize = 0;
-        let ok = SendMessageTimeoutW(hwnd, WM_NCHITTEST, 0, lparam, SMTO_ABORTIFHUNG, 50, &mut res);
-        if ok == 0 {
-            0
-        } else {
-            res as isize
-        }
-    }
-}
-
-fn is_grab_ht(ht: isize) -> bool {
-    ht == HTCAPTION || (HTLEFT..=HTBOTTOMRIGHT).contains(&ht)
-}
-
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Guid {
@@ -981,14 +938,9 @@ fn contact_down(hwnd: Hwnd, id: u32, x: f32, y: f32, now: u64) {
         // 「意図した移動」とみなす (1回目=カーソル移動、2回目=ドラッグ)
         st.deadzone = st.mode == Mode::Pad;
         unsafe { SetTimer(hwnd, 1, 80, 0) };
-        // 枠・タイトルバーの上での (a) 2回目タッチは、その場で即押下して掴む
-        // (動き出してから押下すると位置がずれて細い枠を外すため)。
-        // 保留中のクリックは送らずに捨てる (送るとダブルクリックになる)
-        if st.drag_armed && is_grab_ht(nc_hit_at_cursor()) {
-            st.dragging = true;
-            clear_pending(hwnd);
-            mouse_left(hwnd, true);
-        }
+        // 枠・タイトルバーでも特別扱いはしない (旧「方式A」の即押下は廃止)。
+        // デッドゾーンを超えた時点で「狙った点」のまま押下する一般経路で
+        // 枠も掴める。即押下は、押下位置がずれる問題への対症療法だった
     }
     st.contacts.insert(id, Contact { x, y, moved: 0.0 });
     // 2本指になったらスクロール操作なので、保留中のクリックは確定させる
