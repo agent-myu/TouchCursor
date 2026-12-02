@@ -966,9 +966,10 @@ fn contact_down(hwnd: Hwnd, id: u32, x: f32, y: f32, now: u64) {
         st.wheel_acc = 0.0;
         st.drag_armed = st.mode == Mode::Pad && st.pending_click;
         st.dragging = false;
-        // 2回目タッチにはデッドゾーンを付ける: キャリブレーションで測った
-        // 範囲の微小移動は無視し、超えたら溜めた分をまとめて反映する
-        st.deadzone = st.drag_armed;
+        // すべてのタッチにデッドゾーンを付ける: タッチ中の自然なブレは
+        // カーソル移動に使わない。キャリブレーションで測った量を超えたら
+        // 「意図した移動」とみなす (1回目=カーソル移動、2回目=ドラッグ)
+        st.deadzone = st.mode == Mode::Pad;
         unsafe { SetTimer(hwnd, 1, 80, 0) };
         // 枠・タイトルバーの上での (a) 2回目タッチは、その場で即押下して掴む
         // (動き出してから押下すると位置がずれて細い枠を外すため)。
@@ -1005,10 +1006,10 @@ fn contact_move(hwnd: Hwnd, id: u32, x: f32, y: f32) {
         c.y = y;
         if st.mode == Mode::Pad && !st.session_consumed {
             if n == 1 {
-                // デッドゾーン (2回目タッチ): キャリブレーションで決めた閾値
-                // までは微小移動を無視してカーソルを動かさない。超えたら
-                // 「狙った点」のまま押下してドラッグ開始する。溜めた移動は
-                // 捨てる (先にカーソルを動かしてから掴むと狙いがズレるため)
+                // デッドゾーン: キャリブレーションで決めた閾値までは
+                // タッチ中のブレを無視してカーソルを動かさない。超えたら
+                // 「狙った点」のまま (2回目なら押下してドラッグ開始)。
+                // 溜めた移動は捨てる (先に動かしてから掴むと狙いがズレる)
                 if st.deadzone {
                     if c.moved > st.tap_max_move {
                         st.deadzone = false;
@@ -1496,6 +1497,7 @@ struct Calib {
     max_move: f32,  // 開始点からの最大変位 (直線距離)
     accum: f32,     // |dx|+|dy| の積算 (本体の moved と同じ物差し)
     tap_durs: Vec<u64>,
+    tap_moves: Vec<f32>, // タップ中のブレ (積算移動量)
     expect_second: bool,
     first_up: u64,
     skip_first: bool,
@@ -1541,6 +1543,7 @@ fn open_calibration(main: Hwnd) {
             max_move: 0.0,
             accum: 0.0,
             tap_durs: Vec::new(),
+            tap_moves: Vec::new(),
             expect_second: false,
             first_up: 0,
             skip_first: false,
@@ -1615,8 +1618,11 @@ fn calib_finish_step(c: &mut Calib) {
             if let Some(mx) = c.drag_intervals.iter().max().copied() {
                 c.new_arb = c.new_arb.max((mx + 60).clamp(200, 500));
             }
-            let mx = c.drag_drifts.iter().copied().fold(0.0f32, f32::max);
-            c.new_tap_move = (mx + 12.0).clamp(15.0, 70.0);
+            // デッドゾーン量は「タップ中のブレ」と「ドラッグ開始前のブレ」の
+            // 大きい方 + 余裕で決める (タッチ中の小さな移動は使わない)
+            let tap_mx = c.tap_moves.iter().copied().fold(0.0f32, f32::max);
+            let drag_mx = c.drag_drifts.iter().copied().fold(0.0f32, f32::max);
+            c.new_tap_move = (tap_mx.max(drag_mx) + 12.0).clamp(15.0, 70.0);
         }
         _ => {}
     }
@@ -1724,6 +1730,7 @@ fn calib_pointer(hwnd: Hwnd, msg: u32, w: usize) {
                 1 => {
                     if is_tap {
                         c.tap_durs.push(dur);
+                        c.tap_moves.push(c.accum);
                         c.count += 1;
                         if c.count >= 3 {
                             c.step = 2;
@@ -1844,7 +1851,7 @@ fn calib_paint(hwnd: Hwnd) {
                 (
                     "結果".to_string(),
                     format!(
-                        "ダブルタップ間隔: 最大 {iv_max}ms / ドラッグの2回目まで: 最大 {div_max}ms\n→ クリック仲裁ウィンドウ: {}ms\n\n長押し: 最短 {hold_min}ms\n→ 長押し判定: {}ms\n\nドラッグ開始のブレ実測 → ドラッグ開始量: {:.0}px\n\n（参考）タップ時間: 平均 {tap_avg}ms",
+                        "ダブルタップ間隔: 最大 {iv_max}ms / ドラッグの2回目まで: 最大 {div_max}ms\n→ クリック仲裁ウィンドウ: {}ms\n\n長押し: 最短 {hold_min}ms\n→ 長押し判定: {}ms\n\nタッチ中のブレ実測 → 無視する量 (デッドゾーン): {:.0}px\n\n（参考）タップ時間: 平均 {tap_avg}ms",
                         c.new_arb, c.new_longpress, c.new_tap_move
                     ),
                 )
