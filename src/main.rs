@@ -306,6 +306,8 @@ struct State {
     session_moved: bool,
     session_consumed: bool,
     wheel_acc: f32,
+    cursor_x: f32,
+    cursor_y: f32,
     main_hwnd: Hwnd,
 }
 
@@ -444,6 +446,10 @@ fn set_mode(hwnd: Hwnd, mode: Mode) {
         match mode {
             Mode::Pad => {
                 let (sw, sh) = (GetSystemMetrics(0), GetSystemMetrics(1));
+                let mut pt = Point::default();
+                GetCursorPos(&mut pt);
+                st.cursor_x = pt.x as f32;
+                st.cursor_y = pt.y as f32;
                 SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, sw, sh, SWP_NOACTIVATE);
                 SetLayeredWindowAttributes(hwnd, 0, ALPHA_PAD, LWA_ALPHA);
                 ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -513,13 +519,14 @@ fn on_touch(hwnd: Hwnd, count: usize, handle: isize) {
                 c.y = y;
                 if st.mode == Mode::Pad && !st.session_consumed {
                     if n == 1 {
-                        // 実カーソルをマウス入力として相対移動させる
-                        // (SetCursorPos ではなく SendInput: タッチ中もカーソルが表示され続ける)
-                        let mx = (dx * GAIN).round() as i32;
-                        let my = (dy * GAIN).round() as i32;
-                        if mx != 0 || my != 0 {
-                            send_mouse(mx, my, 0, MOUSEEVENTF_MOVE);
-                        }
+                        // 実カーソルを自前で積算して SetCursorPos で動かす。
+                        // SendInput の相対移動は Windows のポインタ加速と丸めで
+                        // 「相対移動らしくない」感触になったため使わない。
+                        // 小数部を保持するのでゆっくりした動きでも失われない。
+                        let (sw, sh) = unsafe { (GetSystemMetrics(0), GetSystemMetrics(1)) };
+                        st.cursor_x = (st.cursor_x + dx * GAIN).clamp(0.0, (sw - 1) as f32);
+                        st.cursor_y = (st.cursor_y + dy * GAIN).clamp(0.0, (sh - 1) as f32);
+                        unsafe { SetCursorPos(st.cursor_x.round() as i32, st.cursor_y.round() as i32) };
                     } else if n == 2 {
                         st.wheel_acc += dy / 2.0;
                         while st.wheel_acc <= -WHEEL_STEP_PX {
@@ -850,6 +857,8 @@ fn main() {
             session_moved: false,
             session_consumed: false,
             wheel_acc: 0.0,
+            cursor_x: 0.0,
+            cursor_y: 0.0,
             main_hwnd: hwnd,
         });
         RegisterTouchWindow(hwnd, 0);
