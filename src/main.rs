@@ -1095,7 +1095,7 @@ fn contact_up(hwnd: Hwnd, id: u32, now: u64) {
             click(hwnd, false);
             click(hwnd, false);
         } else {
-            // クリックは即送らず 300ms 保留し、ダブルタップ (ドラッグ/ダブル
+            // クリックは即送らず保留し、ダブルタップ (ドラッグ/ダブル
             // クリック) か単独クリックかを仲裁する (タッチパッドと同じ方式)。
             // 即送りすると2回目の押下がダブルクリックに化けるため
             let st = state();
@@ -1103,6 +1103,10 @@ fn contact_up(hwnd: Hwnd, id: u32, now: u64) {
             st.pending_deadline = now + st.arb_window;
             unsafe { SetTimer(hwnd, 2, 40, 0) };
         }
+    } else if st.pending_click {
+        // 2回目を長く押して離した等、タップにもドラッグにもならなかった
+        // 場合は、保留中の1回目を単独クリックとして確定させる
+        flush_pending_click(hwnd);
     }
 }
 
@@ -1123,6 +1127,11 @@ fn flush_pending_click(hwnd: Hwnd) {
 fn on_click_timer(hwnd: Hwnd) {
     let now = unsafe { GetTickCount64() };
     let st = state();
+    // セッション中 (2回目タッチの最中) は確定しない。そのセッションの
+    // 結末 (ダブルクリック/ドラッグ/ただの保持) で解決する
+    if !st.contacts.is_empty() {
+        return;
+    }
     if st.pending_click && now >= st.pending_deadline {
         flush_pending_click(hwnd);
     } else if !st.pending_click {
@@ -1137,13 +1146,16 @@ fn on_timer(hwnd: Hwnd) {
     if st.mode != Mode::Pad || st.session_consumed || st.dragging {
         return;
     }
+    // 2回目タッチ (drag_armed) は「左ボタンを押している」状態なので、
+    // 止まっていても右クリックにはしない (ただ押しているだけ)
+    if st.drag_armed {
+        return;
+    }
     if st.contacts.len() == 1 {
         if now - st.session_start >= st.longpress_ms {
             let c = st.contacts.values().next().unwrap();
             if c.moved <= st.tap_max_move {
                 st.session_consumed = true;
-                // タップ→長押しは「クリックしてから右クリック」として先に確定
-                flush_pending_click(hwnd);
                 click(hwnd, true);
             }
         }
