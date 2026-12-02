@@ -515,6 +515,7 @@ struct State {
     cursor_y: f32,
     pending_click: bool, // 仲裁待ちのクリック (ダブルタップ判定のため保留中)
     pending_deadline: u64,
+    post_up_left: u8,
     drag_armed: bool, // ダブルタップの2回目セッション
     arb_window: u64,   // クリック仲裁の保留時間 (ms, 設定)
     longpress_ms: u64, // 長押し = 右クリックの時間 (ms, 設定)
@@ -1064,6 +1065,29 @@ fn contact_move(hwnd: Hwnd, id: u32, x: f32, y: f32) {
     }
 }
 
+/// 自前で管理している座標へ実カーソルを置き直す (絶対座標 SendInput)
+fn reassert_cursor() {
+    let st = state();
+    let (sw, sh) = unsafe { (GetSystemMetrics(0), GetSystemMetrics(1)) };
+    let nx = (st.cursor_x * 65535.0 / (sw - 1) as f32).round() as i32;
+    let ny = (st.cursor_y * 65535.0 / (sh - 1) as f32).round() as i32;
+    send_mouse(nx, ny, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE);
+}
+
+fn on_post_up_timer(hwnd: Hwnd) {
+    let st = state();
+    if !st.contacts.is_empty() || st.post_up_left == 0 {
+        st.post_up_left = 0;
+        unsafe { KillTimer(hwnd, 5) };
+        return;
+    }
+    reassert_cursor();
+    st.post_up_left -= 1;
+    if st.post_up_left == 0 {
+        unsafe { KillTimer(hwnd, 5) };
+    }
+}
+
 fn contact_up(hwnd: Hwnd, id: u32, now: u64) {
     let st = state();
     st.contacts.remove(&id);
@@ -1071,6 +1095,12 @@ fn contact_up(hwnd: Hwnd, id: u32, now: u64) {
         return;
     }
     unsafe { KillTimer(hwnd, 1) };
+    // 離した瞬間、OS が標準のタッチリリースとして実カーソルを指の位置へ
+    // 戻すことがある (ユーザー指摘)。少し置いてから自前座標へ置き直して
+    // ワープに勝つ (タイマー5、50ms x 2回)。新しいタッチが始まって
+    // いたら置き直しはしない (セッション開始時の再同期が面倒を見る)。
+    st.post_up_left = 2;
+    unsafe { SetTimer(hwnd, 5, 50, 0) };
     st.deadzone = false;
     if st.dragging {
         // D&D 終了: 左ボタンを解放
@@ -1464,6 +1494,8 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w: usize, l: isize) -> 
         WM_TIMER => {
             if w == 2 {
                 on_click_timer(hwnd);
+            } else if w == 5 {
+                on_post_up_timer(hwnd);
             } else {
                 on_timer(hwnd);
             }
