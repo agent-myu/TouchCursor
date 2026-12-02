@@ -300,6 +300,35 @@ extern "system" {
     fn Shell_NotifyIconW(msg: u32, data: *mut NotifyIconDataW) -> i32;
 }
 
+#[link(name = "kernel32")]
+extern "system" {
+    fn CreateMutexW(attrs: *mut c_void, initial_owner: i32, name: *const u16) -> isize;
+    fn CloseHandle(handle: isize) -> i32;
+    fn GetLastError() -> u32;
+}
+
+const ERROR_ALREADY_EXISTS: u32 = 183;
+static mut MUTEX_HANDLE: isize = 0;
+
+/// 二重起動チェック。アップデートの引き継ぎ直後は旧プロセスが
+/// 手放すまで少し待つ（最大約3秒）。
+fn acquire_instance_lock() -> bool {
+    for _ in 0..6 {
+        unsafe {
+            let h = CreateMutexW(std::ptr::null_mut(), 0, wide("touch-cursor-single-instance").as_ptr());
+            if h != 0 && GetLastError() != ERROR_ALREADY_EXISTS {
+                MUTEX_HANDLE = h;
+                return true;
+            }
+            if h != 0 {
+                CloseHandle(h);
+            }
+            Sleep(500);
+        }
+    }
+    false
+}
+
 #[link(name = "gdi32")]
 extern "system" {
     fn CreateSolidBrush(color: u32) -> isize;
@@ -897,6 +926,13 @@ fn check_update(hwnd: Hwnd) {
         msgbox(hwnd, "exe の差し替えに失敗しました", MB_OK);
         return;
     }
+    // 新版が二重起動チェックに引っかからないよう、先にミューテックスを手放す
+    unsafe {
+        if MUTEX_HANDLE != 0 {
+            CloseHandle(MUTEX_HANDLE);
+            MUTEX_HANDLE = 0;
+        }
+    }
     let _ = std::process::Command::new(&cur_exe).spawn();
     unsafe { PostQuitMessage(0) };
 }
@@ -969,6 +1005,9 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w: usize, l: isize) -> 
 }
 
 fn main() {
+    if !acquire_instance_lock() {
+        return; // 既に起動している
+    }
     // 前回アップデートで残った .old を掃除
     if let Ok(exe) = std::env::current_exe() {
         let old = exe.with_extension("old");
