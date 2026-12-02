@@ -637,34 +637,45 @@ fn parse_version(s: &str) -> (u32, u32, u32) {
     (a, b, c)
 }
 
-fn extract_json_str(json: &str, key: &str, after: usize) -> Option<String> {
-    let pat = format!("\"{}\": \"", key);
-    let start = json[after..].find(&pat)? + after + pat.len();
-    let end = json[start..].find('"')? + start;
-    Some(json[start..end].to_string())
+fn curl_err(prefix: &str, out: &std::process::Output) -> String {
+    let e = String::from_utf8_lossy(&out.stderr);
+    let e = e.trim();
+    if e.is_empty() {
+        format!("{} (curl 終了コード: {:?})", prefix, out.status.code())
+    } else {
+        format!("{}\n{}", prefix, &e[..e.len().min(200)])
+    }
 }
 
 fn check_update(hwnd: Hwnd) {
     let current = env!("CARGO_PKG_VERSION");
+    // GitHub API は使わない (レート制限回避)。
+    // releases/latest のリダイレクト先 URL 末尾が最新タグ。
     let out = std::process::Command::new("curl.exe")
         .args([
             "-fsSL",
-            "-H",
-            "User-Agent: touch-cursor",
-            "https://api.github.com/repos/agent-myu/touch-cursor/releases/latest",
+            "-o",
+            "NUL",
+            "-w",
+            "%{url_effective}",
+            "https://github.com/agent-myu/touch-cursor/releases/latest",
         ])
         .output();
-    let json = match out {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).to_string(),
-        _ => {
-            msgbox(hwnd, "アップデート情報を取得できませんでした", MB_OK);
+    let final_url = match out {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
+        Ok(o) => {
+            msgbox(hwnd, &curl_err("アップデート情報を取得できませんでした", &o), MB_OK);
+            return;
+        }
+        Err(e) => {
+            msgbox(hwnd, &format!("curl.exe を起動できませんでした: {}", e), MB_OK);
             return;
         }
     };
-    let tag = match extract_json_str(&json, "tag_name", 0) {
-        Some(t) => t,
-        None => {
-            msgbox(hwnd, "アップデート情報を取得できませんでした", MB_OK);
+    let tag = match final_url.rsplit("/tag/").next() {
+        Some(t) if t.starts_with('v') => t.to_string(),
+        _ => {
+            msgbox(hwnd, "最新版のタグを読み取れませんでした", MB_OK);
             return;
         }
     };
@@ -672,18 +683,10 @@ fn check_update(hwnd: Hwnd) {
         msgbox(hwnd, &format!("最新版です (v{})", current), MB_OK);
         return;
     }
-    // zip アセットの URL を探す
-    let name_pos = match json.find("\"name\": \"touch-cursor.zip\"") {
-        Some(p) => p,
-        None => {
-            msgbox(hwnd, "リリースに zip が見つかりませんでした", MB_OK);
-            return;
-        }
-    };
-    let url = match extract_json_str(&json, "browser_download_url", name_pos) {
-        Some(u) => u,
-        None => return,
-    };
+    let url = format!(
+        "https://github.com/agent-myu/touch-cursor/releases/download/{}/touch-cursor.zip",
+        tag
+    );
     if msgbox(
         hwnd,
         &format!("新しいバージョン {} があります。更新しますか？", tag),
@@ -698,10 +701,17 @@ fn check_update(hwnd: Hwnd) {
     let zip = dir.join("touch-cursor.zip");
     let dl = std::process::Command::new("curl.exe")
         .args(["-fsSL", "-o", zip.to_str().unwrap_or(""), &url])
-        .status();
-    if !matches!(dl, Ok(s) if s.success()) {
-        msgbox(hwnd, "ダウンロードに失敗しました", MB_OK);
-        return;
+        .output();
+    match dl {
+        Ok(o) if o.status.success() => {}
+        Ok(o) => {
+            msgbox(hwnd, &curl_err("ダウンロードに失敗しました", &o), MB_OK);
+            return;
+        }
+        Err(e) => {
+            msgbox(hwnd, &format!("curl.exe を起動できませんでした: {}", e), MB_OK);
+            return;
+        }
     }
     let ex = std::process::Command::new("tar.exe")
         .args(["-xf", zip.to_str().unwrap_or(""), "-C", dir.to_str().unwrap_or("")])
