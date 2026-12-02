@@ -2017,6 +2017,7 @@ fn main() {
             cursor_y: 0.0,
             pending_click: false,
             pending_deadline: 0,
+            post_up_left: 0,
             drag_armed: false,
             arb_window: 300,
             longpress_ms: LONGPRESS_MS,
