@@ -74,6 +74,8 @@ const NIF_MESSAGE: u32 = 0x0000_0001;
 const NIF_ICON: u32 = 0x0000_0002;
 const NIF_TIP: u32 = 0x0000_0004;
 const TPM_RETURNCMD: u32 = 0x0100;
+const TPM_RIGHTALIGN: u32 = 0x0008;
+const TPM_BOTTOMALIGN: u32 = 0x0020;
 const MENU_TOGGLE: usize = 1001;
 const MENU_QUIT: usize = 1002;
 const MENU_UPDATE: usize = 1003;
@@ -498,7 +500,17 @@ fn tray_menu(hwnd: Hwnd) {
         let mut pt = Point::default();
         GetCursorPos(&mut pt);
         SetForegroundWindow(hwnd);
-        let cmd = TrackPopupMenu(menu, TPM_RETURNCMD, pt.x, pt.y, 0, hwnd, std::ptr::null());
+        // メニューの右下をタップ位置に合わせ、上方向に開く。
+        // 既定の左上基準だとタスクバーの下に潜ってしまう。
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_RIGHTALIGN | TPM_BOTTOMALIGN,
+            pt.x,
+            pt.y,
+            0,
+            hwnd,
+            std::ptr::null(),
+        );
         DestroyMenu(menu);
         match cmd as usize {
             MENU_TOGGLE => {
