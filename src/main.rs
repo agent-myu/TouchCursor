@@ -537,7 +537,7 @@ struct State {
 fn apply_hole(hwnd: Hwnd, force: bool) {
     let st = state();
     let (cx, cy) = (st.cursor_x.round() as i32, st.cursor_y.round() as i32);
-    if !force && (cx - st.hole_cx).abs() < 5 && (cy - st.hole_cy).abs() < 5 {
+    if !force && (cx - st.hole_cx).abs() < 3 && (cy - st.hole_cy).abs() < 3 {
         return;
     }
     st.hole_cx = cx;
@@ -545,10 +545,12 @@ fn apply_hole(hwnd: Hwnd, force: bool) {
     unsafe {
         let (sw, sh) = (GetSystemMetrics(0), GetSystemMetrics(1));
         let full = CreateRectRgn(0, 0, sw, sh);
-        // 穴は大きめ (64x64)。小さいと追随の遅れや座標の丸めで本物の
-        // カーソル位置が穴の外に出て、下のアプリにホバーや枠判定が
-        // 届かなくなる。指の位置とは無関係の場所なので大きくて困らない。
-        let hole = CreateRectRgn(cx - 32, cy - 32, cx + 32, cy + 32);
+        // 穴は 16x16 に絞る。64x64 だった頃は、カーソル近くへのタッチが
+        // 穴から下のアプリへ抜け、OS のタッチ→マウス変換で「指の位置で
+        // クリックされ、離すとカーソルが指の位置に出る」事故が起きた。
+        // セッション開始時の再同期 (v0.8.5) で自前座標と実カーソルが
+        // 一致するようになったので、ホバー用途にはこの大きさで足りる。
+        let hole = CreateRectRgn(cx - 8, cy - 8, cx + 8, cy + 8);
         CombineRgn(full, full, hole, RGN_DIFF);
         DeleteObject(hole);
         SetWindowRgn(hwnd, full, 1); // リージョンの所有権は OS へ移る
