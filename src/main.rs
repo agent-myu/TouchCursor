@@ -404,7 +404,29 @@ struct State {
     last_tap_end: u64,
     drag_armed: bool, // ダブルタップの2回目セッション
     dragging: bool,    // 左ボタンを押下中 (D&D)
+    hole_cx: i32,      // 常駐の穴 (ホバー用) の中心
+    hole_cy: i32,
     main_hwnd: Hwnd,
+}
+
+/// カーソル周りに小さな穴を常時開ける。下のアプリへマウス移動
+/// (ホバー) とクリックを通すため。数pxの移動では張り替えない。
+fn apply_hole(hwnd: Hwnd, force: bool) {
+    let st = state();
+    let (cx, cy) = (st.cursor_x.round() as i32, st.cursor_y.round() as i32);
+    if !force && (cx - st.hole_cx).abs() < 5 && (cy - st.hole_cy).abs() < 5 {
+        return;
+    }
+    st.hole_cx = cx;
+    st.hole_cy = cy;
+    unsafe {
+        let (sw, sh) = (GetSystemMetrics(0), GetSystemMetrics(1));
+        let full = CreateRectRgn(0, 0, sw, sh);
+        let hole = CreateRectRgn(cx - 5, cy - 5, cx + 5, cy + 5);
+        CombineRgn(full, full, hole, RGN_DIFF);
+        DeleteObject(hole);
+        SetWindowRgn(hwnd, full, 1); // リージョンの所有権は OS へ移る
+    }
 }
 
 /// 緊急停止エリア (画面右下)。オーバーレイ内蔵。
@@ -443,25 +465,15 @@ fn send_mouse(dx: i32, dy: i32, data: i32, flags: u32) {
     }
 }
 
-/// 左ボタンの押下/解放だけを送る (D&D 用)。穴あけは click と同じ。
+/// 左ボタンの押下/解放だけを送る (D&D 用)。
+/// 配送はカーソル周りの常駐の穴 (apply_hole) 経由。
 fn mouse_left(hwnd: Hwnd, down: bool) {
-    let mut cur = Point::default();
-    unsafe { GetCursorPos(&mut cur) };
-    unsafe {
-        let (sw, sh) = (GetSystemMetrics(0), GetSystemMetrics(1));
-        let full = CreateRectRgn(0, 0, sw, sh);
-        let hole = CreateRectRgn(cur.x - 6, cur.y - 6, cur.x + 6, cur.y + 6);
-        CombineRgn(full, full, hole, RGN_DIFF);
-        DeleteObject(hole);
-        SetWindowRgn(hwnd, full, 1);
-        send_mouse(0, 0, 0, if down { MOUSEEVENTF_LEFTDOWN } else { MOUSEEVENTF_LEFTUP });
-        Sleep(10);
-        SetWindowRgn(hwnd, 0, 1);
-    }
+    apply_hole(hwnd, true);
+    send_mouse(0, 0, 0, if down { MOUSEEVENTF_LEFTDOWN } else { MOUSEEVENTF_LEFTUP });
+    unsafe { Sleep(10) };
 }
 
-/// クリックを下のアプリへ届けるため、カーソル位置に小さな穴
-/// (ウィンドウリージョンの切り抜き) を開けて注入する。
+/// クリックはカーソル周りの常駐の穴を通して下のアプリへ届ける。
 /// オーバーレイ自体は表示したままなのでチラつかない。
 fn click(hwnd: Hwnd, right: bool) {
     let (down, up) = if right {
@@ -469,22 +481,10 @@ fn click(hwnd: Hwnd, right: bool) {
     } else {
         (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP)
     };
-    let mut cur = Point::default();
-    unsafe { GetCursorPos(&mut cur) };
-    let (cx, cy) = (cur.x, cur.y);
-    unsafe {
-        let (sw, sh) = (GetSystemMetrics(0), GetSystemMetrics(1));
-        let full = CreateRectRgn(0, 0, sw, sh);
-        let hole = CreateRectRgn(cx - 6, cy - 6, cx + 6, cy + 6);
-        CombineRgn(full, full, hole, RGN_DIFF);
-        DeleteObject(hole);
-        SetWindowRgn(hwnd, full, 1); // リージョンの所有権は OS へ移る
-        send_mouse(0, 0, 0, down);
-        Sleep(10);
-        send_mouse(0, 0, 0, up);
-        Sleep(10);
-        SetWindowRgn(hwnd, 0, 1);
-    }
+    apply_hole(hwnd, true);
+    send_mouse(0, 0, 0, down);
+    unsafe { Sleep(10) };
+    send_mouse(0, 0, 0, up);
 }
 
 // ---------- トレイアイコン ----------
@@ -575,8 +575,12 @@ fn set_mode(hwnd: Hwnd, mode: Mode) {
                 SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, sw, sh, SWP_NOACTIVATE);
                 render_overlay(hwnd);
                 ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                st.hole_cx = -10000;
+                st.hole_cy = -10000;
+                apply_hole(hwnd, true);
             }
             Mode::Hidden => {
+                unsafe { SetWindowRgn(hwnd, 0, 1) };
                 ShowWindow(hwnd, SW_HIDE);
             }
         }
@@ -657,6 +661,7 @@ fn contact_move(hwnd: Hwnd, id: u32, x: f32, y: f32) {
                 let nx = (st.cursor_x * 65535.0 / (sw - 1) as f32).round() as i32;
                 let ny = (st.cursor_y * 65535.0 / (sh - 1) as f32).round() as i32;
                 send_mouse(nx, ny, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE);
+                apply_hole(hwnd, false); // 穴をカーソルに追随させる (ホバー/ホイール用)
                 // ダブルタップ保持ドラッグ: 2回目のセッションで動き出したら押下
                 if st.drag_armed && !st.dragging && c.moved > TAP_MAX_MOVE {
                     st.dragging = true;
@@ -1065,6 +1070,8 @@ fn main() {
             last_tap_end: 0,
             drag_armed: false,
             dragging: false,
+            hole_cx: -10000,
+            hole_cy: -10000,
             main_hwnd: hwnd,
         });
         RegisterHotKey(hwnd, HOTKEY_TOGGLE, MOD_CONTROL | MOD_ALT, VK_P as u32);
