@@ -166,6 +166,35 @@ struct PaintStruct {
 }
 
 #[repr(C)]
+struct BitmapInfoHeader {
+    bi_size: u32,
+    bi_width: i32,
+    bi_height: i32,
+    bi_planes: u16,
+    bi_bit_count: u16,
+    bi_compression: u32,
+    bi_size_image: u32,
+    bi_x_pels_per_meter: i32,
+    bi_y_pels_per_meter: i32,
+    bi_clr_used: u32,
+    bi_clr_important: u32,
+}
+
+#[repr(C)]
+struct BitmapInfo {
+    header: BitmapInfoHeader,
+    colors: [u32; 1],
+}
+
+#[repr(C)]
+struct BlendFunction {
+    blend_op: u8,
+    blend_flags: u8,
+    source_constant_alpha: u8,
+    alpha_format: u8,
+}
+
+#[repr(C)]
 struct NotifyIconDataW {
     cb_size: u32,
     _pad0: u32,
@@ -244,6 +273,17 @@ extern "system" {
     fn SetWindowRgn(hwnd: Hwnd, rgn: isize, redraw: i32) -> i32;
     fn MessageBoxW(hwnd: Hwnd, text: *const u16, caption: *const u16, typ: u32) -> i32;
     fn DrawTextW(hdc: isize, text: *const u16, count: i32, rect: *mut Rect, format: u32) -> i32;
+    fn UpdateLayeredWindow(
+        hwnd: Hwnd,
+        hdc_dst: isize,
+        ppt_dst: *const Point,
+        psize: *const Point,
+        hdc_src: isize,
+        ppt_src: *const Point,
+        color_key: u32,
+        blend: *const BlendFunction,
+        flags: u32,
+    ) -> i32;
 }
 
 #[link(name = "shell32")]
@@ -269,7 +309,21 @@ extern "system" {
     fn CreatePen(style: i32, width: i32, color: u32) -> isize;
     fn CreateRectRgn(x1: i32, y1: i32, x2: i32, y2: i32) -> isize;
     fn CombineRgn(dst: isize, src1: isize, src2: isize, mode: i32) -> i32;
+    fn CreateCompatibleDC(hdc: isize) -> isize;
+    fn CreateDIBSection(
+        hdc: isize,
+        bmi: *const BitmapInfo,
+        usage: u32,
+        bits: *mut *mut c_void,
+        section: isize,
+        offset: u32,
+    ) -> isize;
+    fn DeleteDC(hdc: isize) -> i32;
 }
+
+const ULW_ALPHA: u32 = 0x0000_0002;
+const AC_SRC_OVER: u8 = 0;
+const AC_SRC_ALPHA: u8 = 1;
 
 const RGN_DIFF: i32 = 3;
 
@@ -283,7 +337,7 @@ const TAP_MAX_MS: u64 = 600;
 const TAP_MAX_MOVE: f32 = 30.0;
 const LONGPRESS_MS: u64 = 500; // 長押し = 右クリック
 const WHEEL_STEP_PX: f32 = 28.0;
-const ALPHA_PAD: u8 = 46;
+const SMOKE_ALPHA: u32 = 18; // 背景のα (ピクセル単位αでほぼ透明に)
 const STOP_SIZE: i32 = 64;
 
 // ---------- 状態 ----------
@@ -372,7 +426,6 @@ fn click(hwnd: Hwnd, right: bool) {
         send_mouse(0, 0, 0, up);
         Sleep(10);
         SetWindowRgn(hwnd, 0, 1);
-        InvalidateRect(hwnd, std::ptr::null(), 1);
     }
 }
 
@@ -452,14 +505,13 @@ fn set_mode(hwnd: Hwnd, mode: Mode) {
                 st.cursor_x = pt.x as f32;
                 st.cursor_y = pt.y as f32;
                 SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, sw, sh, SWP_NOACTIVATE);
-                SetLayeredWindowAttributes(hwnd, 0, ALPHA_PAD, LWA_ALPHA);
+                render_overlay(hwnd);
                 ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             }
             Mode::Hidden => {
                 ShowWindow(hwnd, SW_HIDE);
             }
         }
-        InvalidateRect(hwnd, std::ptr::null(), 1);
     }
 }
 
@@ -581,51 +633,92 @@ fn on_timer(hwnd: Hwnd) {
     }
 }
 
-// ---------- 描画 ----------
-fn on_paint(hwnd: Hwnd) {
-    let mut ps = PaintStruct {
-        hdc: 0,
-        f_erase: 0,
-        rc_paint: Rect::default(),
-        f_restore: 0,
-        f_inc_update: 0,
-        rgb_reserved: [0; 32],
-    };
+// ---------- 描画 (ピクセル単位α) ----------
+// 背景はほぼ透明、ヒントと緊急停止ボタンだけ不透明に描く。
+// 定数αの全面スモークだと画面全体が暗くなるため、この方式にする。
+fn render_overlay(hwnd: Hwnd) {
     unsafe {
-        let hdc = BeginPaint(hwnd, &mut ps);
-        let mut rc = Rect::default();
-        GetClientRect(hwnd, &mut rc);
-        let brush = CreateSolidBrush(0x00202020);
-        FillRect(hdc, &rc, brush);
-        DeleteObject(brush);
-        // 下端ヒント
-        SetBkMode(hdc, TRANSPARENT_BK);
-        SetTextColor(hdc, 0x00909090);
-        let font = CreateFontW(16, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 0, 0, wide("Segoe UI").as_ptr());
-        let old = SelectObject(hdc, font);
-        let text = wide("タップ=クリック / 長押し=右クリック / 右下の赤ボタン=終了");
-        let mut trc = Rect {
-            left: rc.left,
-            top: rc.bottom - 44,
-            right: rc.right,
-            bottom: rc.bottom - 8,
+        let (sw, sh) = (GetSystemMetrics(0), GetSystemMetrics(1));
+        if sw <= 0 || sh <= 0 {
+            return;
+        }
+        let bmi = BitmapInfo {
+            header: BitmapInfoHeader {
+                bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+                bi_width: sw,
+                bi_height: -sh, // top-down
+                bi_planes: 1,
+                bi_bit_count: 32,
+                bi_compression: 0,
+                bi_size_image: 0,
+                bi_x_pels_per_meter: 0,
+                bi_y_pels_per_meter: 0,
+                bi_clr_used: 0,
+                bi_clr_important: 0,
+            },
+            colors: [0],
         };
-        DrawTextW(hdc, text.as_ptr(), (text.len() - 1) as i32, &mut trc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        SelectObject(hdc, old);
+        let mem_dc = CreateCompatibleDC(0);
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        let dib = CreateDIBSection(mem_dc, &bmi, 0, &mut bits, 0, 0);
+        if dib == 0 || bits.is_null() {
+            DeleteDC(mem_dc);
+            return;
+        }
+        let old_bmp = SelectObject(mem_dc, dib);
+        let npix = (sw * sh) as usize;
+        let px = std::slice::from_raw_parts_mut(bits as *mut u32, npix);
+        // プリマルチプライド済みスモークで全面を埋める (RGB 0x20 × α)
+        let a = SMOKE_ALPHA;
+        let ch = (0x20 * a / 255) as u32;
+        let smoke = (a << 24) | (ch << 16) | (ch << 8) | ch;
+        px.fill(smoke);
+
+        // ヒント (下端中央)
+        SetBkMode(mem_dc, TRANSPARENT_BK);
+        SetTextColor(mem_dc, 0x00B0B0B0);
+        let font = CreateFontW(16, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 3, 0, wide("Segoe UI").as_ptr());
+        let old_font = SelectObject(mem_dc, font);
+        let text = wide("タップ=クリック / 長押し=右クリック / 右下の赤ボタン=終了");
+        let mut trc = Rect { left: 0, top: sh - 44, right: sw, bottom: sh - 8 };
+        DrawTextW(mem_dc, text.as_ptr(), (text.len() - 1) as i32, &mut trc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        SelectObject(mem_dc, old_font);
         DeleteObject(font);
-        // 緊急停止ボタン (右下・内蔵)
+
+        // 緊急停止ボタン (右下)
         let mut sr = stop_rect();
         let red = CreateSolidBrush(0x000000C8); // 赤 (BGR)
-        FillRect(hdc, &sr, red);
+        FillRect(mem_dc, &sr, red);
         DeleteObject(red);
-        SetTextColor(hdc, 0x00FFFFFF);
-        let font2 = CreateFontW(26, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 0, 0, wide("Segoe UI").as_ptr());
-        let old2 = SelectObject(hdc, font2);
+        SetTextColor(mem_dc, 0x00FFFFFF);
+        let font2 = CreateFontW(26, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 3, 0, wide("Segoe UI").as_ptr());
+        let old_font2 = SelectObject(mem_dc, font2);
         let xtext = wide("X");
-        DrawTextW(hdc, xtext.as_ptr(), (xtext.len() - 1) as i32, &mut sr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        SelectObject(hdc, old2);
+        DrawTextW(mem_dc, xtext.as_ptr(), (xtext.len() - 1) as i32, &mut sr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        SelectObject(mem_dc, old_font2);
         DeleteObject(font2);
-        EndPaint(hwnd, &ps);
+
+        // α修正: GDI が描いたピクセルはα=0になっているので不透明に直す
+        // (スモーク部分は SMOKE_ALPHA で埋めてあるので対象外)
+        for p in px.iter_mut() {
+            if *p >> 24 == 0 {
+                *p |= 0xFF00_0000;
+            }
+        }
+
+        let dst = Point { x: 0, y: 0 };
+        let size = Point { x: sw, y: sh };
+        let src = Point { x: 0, y: 0 };
+        let blend = BlendFunction {
+            blend_op: AC_SRC_OVER,
+            blend_flags: 0,
+            source_constant_alpha: 255,
+            alpha_format: AC_SRC_ALPHA,
+        };
+        UpdateLayeredWindow(hwnd, 0, &dst, &size, mem_dc, &src, 0, &blend, ULW_ALPHA);
+        SelectObject(mem_dc, old_bmp);
+        DeleteObject(dib);
+        DeleteDC(mem_dc);
     }
 }
 
@@ -758,7 +851,17 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w: usize, l: isize) -> 
             0
         }
         WM_PAINT => {
-            on_paint(hwnd);
+            // 描画は render_overlay (UpdateLayeredWindow) が担う
+            let mut ps = PaintStruct {
+                hdc: 0,
+                f_erase: 0,
+                rc_paint: Rect::default(),
+                f_restore: 0,
+                f_inc_update: 0,
+                rgb_reserved: [0; 32],
+            };
+            BeginPaint(hwnd, &mut ps);
+            EndPaint(hwnd, &ps);
             0
         }
         WM_TRAYICON => {
@@ -869,7 +972,8 @@ fn main() {
         RegisterHotKey(hwnd, HOTKEY_QUIT, MOD_CONTROL | MOD_ALT, VK_Q as u32);
         let mut d = tray_data(hwnd);
         Shell_NotifyIconW(NIM_ADD, &mut d);
-        // 初期状態はトレイのみ (ウィンドウは隠したまま)
+        // 起動したらすぐパッドモードで開始する
+        set_mode(hwnd, Mode::Pad);
 
         let mut msg = Msg {
             hwnd: 0,
