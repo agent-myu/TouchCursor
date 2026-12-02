@@ -19,7 +19,10 @@ const WM_LBUTTONDOWN: u32 = 0x0201;
 const WM_LBUTTONUP: u32 = 0x0202;
 const WM_RBUTTONUP: u32 = 0x0205;
 const WM_CONTEXTMENU: u32 = 0x007B;
-const WM_TOUCH: u32 = 0x0240;
+const WM_POINTERUPDATE: u32 = 0x0245;
+const WM_POINTERDOWN: u32 = 0x0246;
+const WM_POINTERUP: u32 = 0x0247;
+const PT_TOUCH: u32 = 2;
 const WM_HOTKEY: u32 = 0x0312;
 const WM_TIMER: u32 = 0x0113;
 const WM_TRAYICON: u32 = 0x0401;
@@ -123,17 +126,23 @@ struct WndClassW {
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct TouchInput {
-    x: i32,
-    y: i32,
-    h_source: isize,
-    dw_id: u32,
-    dw_flags: u32,
-    dw_mask: u32,
+struct PointerInfo {
+    pointer_type: u32,
+    pointer_id: u32,
+    frame_id: u32,
+    pointer_flags: u32,
+    source_device: isize,
+    hwnd_target: Hwnd,
+    pt_pixel: Point,
+    pt_himetric: Point,
+    pt_pixel_raw: Point,
+    pt_himetric_raw: Point,
     dw_time: u32,
-    dw_extra_info: usize,
-    cx_contact: u32,
-    cy_contact: u32,
+    history_count: u32,
+    input_data: i32,
+    dw_key_states: u32,
+    performance_count: u64,
+    button_change_type: u32,
 }
 
 #[repr(C)]
@@ -246,9 +255,7 @@ extern "system" {
     fn SetWindowPos(hwnd: Hwnd, after: Hwnd, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
     fn GetSystemMetrics(index: i32) -> i32;
     fn SetLayeredWindowAttributes(hwnd: Hwnd, key: u32, alpha: u8, flags: u32) -> i32;
-    fn RegisterTouchWindow(hwnd: Hwnd, flags: u32) -> i32;
-    fn GetTouchInputInfo(handle: isize, count: u32, inputs: *mut TouchInput, size: i32) -> i32;
-    fn CloseTouchInputHandle(handle: isize) -> i32;
+    fn GetPointerInfo(pointer_id: u32, info: *mut PointerInfo) -> i32;
     fn SendInput(count: u32, inputs: *const Input, size: i32) -> u32;
     fn LoadCursorW(instance: Hinstance, name: usize) -> isize;
     fn LoadIconW(instance: Hinstance, name: usize) -> isize;
@@ -535,119 +542,124 @@ fn set_mode(hwnd: Hwnd, mode: Mode) {
     }
 }
 
-// ---------- タッチ処理 (パッド) ----------
-fn on_touch(hwnd: Hwnd, count: usize, handle: isize) {
-    let mut inputs = vec![TouchInput::default(); count];
-    let ok = unsafe {
-        GetTouchInputInfo(
-            handle,
-            count as u32,
-            inputs.as_mut_ptr(),
-            std::mem::size_of::<TouchInput>() as i32,
-        )
-    };
-    unsafe { CloseTouchInputHandle(handle) };
-    if ok == 0 {
+// ---------- ポインタ処理 (パッド) ----------
+// WM_TOUCH ではなく WM_POINTER で受ける。WM_TOUCH だと指を離したときに
+// OS が実カーソルを指の位置へ戻してしまう (マウスへのプロモーション)。
+fn on_pointer(hwnd: Hwnd, msg: u32, w: usize) {
+    let pointer_id = (w & 0xFFFF) as u32;
+    let mut info = PointerInfo::default();
+    if unsafe { GetPointerInfo(pointer_id, &mut info) } == 0 {
         return;
     }
+    if info.pointer_type != PT_TOUCH {
+        return;
+    }
+    let x = info.pt_pixel.x as f32;
+    let y = info.pt_pixel.y as f32;
     let now = unsafe { GetTickCount64() };
+    match msg {
+        WM_POINTERDOWN => contact_down(hwnd, pointer_id, x, y, now),
+        WM_POINTERUPDATE => contact_move(hwnd, pointer_id, x, y),
+        WM_POINTERUP => contact_up(hwnd, pointer_id, now),
+        _ => {}
+    }
+}
 
-    for ti in &inputs {
-        let x = ti.x as f32 / 100.0;
-        let y = ti.y as f32 / 100.0;
-        if ti.dw_flags & TOUCHEVENTF_DOWN != 0 {
-            // 緊急停止エリアに触れたら即終了
-            if state().mode == Mode::Pad {
-                let sr = stop_rect();
-                if x >= sr.left as f32 && x < sr.right as f32 && y >= sr.top as f32 && y < sr.bottom as f32 {
-                    unsafe { PostQuitMessage(0) };
-                    return;
+fn contact_down(hwnd: Hwnd, id: u32, x: f32, y: f32, now: u64) {
+    // 緊急停止エリアに触れたら即終了
+    if state().mode == Mode::Pad {
+        let sr = stop_rect();
+        if x >= sr.left as f32 && x < sr.right as f32 && y >= sr.top as f32 && y < sr.bottom as f32 {
+            unsafe { PostQuitMessage(0) };
+            return;
+        }
+    }
+    let st = state();
+    if st.contacts.is_empty() {
+        st.session_start = now;
+        st.session_max_contacts = 0;
+        st.session_moved = false;
+        st.session_consumed = false;
+        st.wheel_acc = 0.0;
+        st.drag_armed = st.mode == Mode::Pad && now.saturating_sub(st.last_tap_end) <= 350;
+        st.dragging = false;
+        unsafe { SetTimer(hwnd, 1, 80, 0) };
+    }
+    st.contacts.insert(id, Contact { x, y, moved: 0.0 });
+    let n = st.contacts.len();
+    if n > st.session_max_contacts {
+        st.session_max_contacts = n;
+    }
+}
+
+fn contact_move(hwnd: Hwnd, id: u32, x: f32, y: f32) {
+    let st = state();
+    let n = st.contacts.len();
+    if let Some(c) = st.contacts.get_mut(&id) {
+        let dx = x - c.x;
+        let dy = y - c.y;
+        c.moved += dx.abs() + dy.abs();
+        if c.moved > TAP_MAX_MOVE {
+            st.session_moved = true;
+        }
+        c.x = x;
+        c.y = y;
+        if st.mode == Mode::Pad && !st.session_consumed {
+            if n == 1 {
+                // 位置は自前で小数部まで積算し、SendInput の絶対座標で注入する。
+                // - 相対 SendInput はポインタ加速+丸めで感触が崩れた
+                // - SetCursorPos はタッチ中にカーソルが隠れて見えなかった
+                // 絶対座標ならマウス入力扱いでカーソルが表示され続け、加速もない。
+                let (sw, sh) = unsafe { (GetSystemMetrics(0), GetSystemMetrics(1)) };
+                st.cursor_x = (st.cursor_x + dx * GAIN).clamp(0.0, (sw - 1) as f32);
+                st.cursor_y = (st.cursor_y + dy * GAIN).clamp(0.0, (sh - 1) as f32);
+                let nx = (st.cursor_x * 65535.0 / (sw - 1) as f32).round() as i32;
+                let ny = (st.cursor_y * 65535.0 / (sh - 1) as f32).round() as i32;
+                send_mouse(nx, ny, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE);
+                // ダブルタップ保持ドラッグ: 2回目のセッションで動き出したら押下
+                if st.drag_armed && !st.dragging && c.moved > TAP_MAX_MOVE {
+                    st.dragging = true;
+                    mouse_left(hwnd, true);
                 }
-            }
-            let st = state();
-            if st.contacts.is_empty() {
-                st.session_start = now;
-                st.session_max_contacts = 0;
-                st.session_moved = false;
-                st.session_consumed = false;
-                st.wheel_acc = 0.0;
-                st.drag_armed = st.mode == Mode::Pad && now.saturating_sub(st.last_tap_end) <= 350;
-                st.dragging = false;
-                unsafe { SetTimer(hwnd, 1, 80, 0) };
-            }
-            st.contacts.insert(ti.dw_id, Contact { x, y, moved: 0.0 });
-            let n = st.contacts.len();
-            if n > st.session_max_contacts {
-                st.session_max_contacts = n;
-            }
-        } else if ti.dw_flags & TOUCHEVENTF_MOVE != 0 {
-            let st = state();
-            let n = st.contacts.len();
-            if let Some(c) = st.contacts.get_mut(&ti.dw_id) {
-                let dx = x - c.x;
-                let dy = y - c.y;
-                c.moved += dx.abs() + dy.abs();
-                if c.moved > TAP_MAX_MOVE {
-                    st.session_moved = true;
+            } else if n == 2 {
+                st.wheel_acc += dy / 2.0;
+                while st.wheel_acc <= -WHEEL_STEP_PX {
+                    send_mouse(0, 0, WHEEL_DELTA, MOUSEEVENTF_WHEEL);
+                    st.wheel_acc += WHEEL_STEP_PX;
                 }
-                c.x = x;
-                c.y = y;
-                if st.mode == Mode::Pad && !st.session_consumed {
-                    if n == 1 {
-                        // 位置は自前で小数部まで積算し、SendInput の絶対座標で注入する。
-                        // - 相対 SendInput はポインタ加速+丸めで感触が崩れた
-                        // - SetCursorPos はタッチ中にカーソルが隠れて見えなかった
-                        // 絶対座標ならマウス入力扱いでカーソルが表示され続け、加速もない。
-                        let (sw, sh) = unsafe { (GetSystemMetrics(0), GetSystemMetrics(1)) };
-                        st.cursor_x = (st.cursor_x + dx * GAIN).clamp(0.0, (sw - 1) as f32);
-                        st.cursor_y = (st.cursor_y + dy * GAIN).clamp(0.0, (sh - 1) as f32);
-                        let nx = (st.cursor_x * 65535.0 / (sw - 1) as f32).round() as i32;
-                        let ny = (st.cursor_y * 65535.0 / (sh - 1) as f32).round() as i32;
-                        send_mouse(nx, ny, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE);
-                        // ダブルタップ保持ドラッグ: 2回目のセッションで動き出したら押下
-                        if st.drag_armed && !st.dragging && c.moved > TAP_MAX_MOVE {
-                            st.dragging = true;
-                            mouse_left(hwnd, true);
-                        }
-                    } else if n == 2 {
-                        st.wheel_acc += dy / 2.0;
-                        while st.wheel_acc <= -WHEEL_STEP_PX {
-                            send_mouse(0, 0, WHEEL_DELTA, MOUSEEVENTF_WHEEL);
-                            st.wheel_acc += WHEEL_STEP_PX;
-                        }
-                        while st.wheel_acc >= WHEEL_STEP_PX {
-                            send_mouse(0, 0, -WHEEL_DELTA, MOUSEEVENTF_WHEEL);
-                            st.wheel_acc -= WHEEL_STEP_PX;
-                        }
-                    }
+                while st.wheel_acc >= WHEEL_STEP_PX {
+                    send_mouse(0, 0, -WHEEL_DELTA, MOUSEEVENTF_WHEEL);
+                    st.wheel_acc -= WHEEL_STEP_PX;
                 }
-            }
-        } else if ti.dw_flags & TOUCHEVENTF_UP != 0 {
-            let st = state();
-            st.contacts.remove(&ti.dw_id);
-            if !st.contacts.is_empty() {
-                continue;
-            }
-            unsafe { KillTimer(hwnd, 1) };
-            if st.dragging {
-                // D&D 終了: 左ボタンを解放
-                st.dragging = false;
-                mouse_left(hwnd, false);
-                continue;
-            }
-            if st.session_consumed {
-                continue;
-            }
-            let held = now - st.session_start;
-            if st.mode == Mode::Pad
-                && held <= TAP_MAX_MS
-                && !st.session_moved
-                && st.session_max_contacts == 1
-            {
-                click(hwnd, false);
-                state().last_tap_end = now;
             }
         }
+    }
+}
+
+fn contact_up(hwnd: Hwnd, id: u32, now: u64) {
+    let st = state();
+    st.contacts.remove(&id);
+    if !st.contacts.is_empty() || st.session_max_contacts == 0 {
+        return;
+    }
+    unsafe { KillTimer(hwnd, 1) };
+    if st.dragging {
+        // D&D 終了: 左ボタンを解放
+        st.dragging = false;
+        mouse_left(hwnd, false);
+        return;
+    }
+    if st.session_consumed {
+        return;
+    }
+    let held = now - st.session_start;
+    if st.mode == Mode::Pad
+        && held <= TAP_MAX_MS
+        && !st.session_moved
+        && st.session_max_contacts == 1
+    {
+        click(hwnd, false);
+        state().last_tap_end = now;
     }
 }
 
@@ -880,8 +892,8 @@ fn check_update(hwnd: Hwnd) {
 // ---------- ウィンドウプロシージャ ----------
 unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w: usize, l: isize) -> Lresult {
     match msg {
-        WM_TOUCH => {
-            on_touch(hwnd, (w & 0xFFFF) as usize, l);
+        WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP => {
+            on_pointer(hwnd, msg, w);
             0
         }
         WM_PAINT => {
@@ -1004,7 +1016,6 @@ fn main() {
             dragging: false,
             main_hwnd: hwnd,
         });
-        RegisterTouchWindow(hwnd, 0);
         RegisterHotKey(hwnd, HOTKEY_TOGGLE, MOD_CONTROL | MOD_ALT, VK_P as u32);
         RegisterHotKey(hwnd, HOTKEY_QUIT, MOD_CONTROL | MOD_ALT, VK_Q as u32);
         let mut d = tray_data(hwnd);
