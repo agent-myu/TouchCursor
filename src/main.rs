@@ -86,7 +86,6 @@ const NIF_TIP: u32 = 0x0000_0004;
 const TPM_RETURNCMD: u32 = 0x0100;
 const TPM_RIGHTALIGN: u32 = 0x0008;
 const TPM_BOTTOMALIGN: u32 = 0x0020;
-const MENU_TOGGLE: usize = 1001;
 const MENU_QUIT: usize = 1002;
 const MENU_UPDATE: usize = 1003;
 const MENU_CALIB: usize = 1004;
@@ -806,11 +805,12 @@ fn tray_data(hwnd: Hwnd) -> NotifyIconDataW {
 fn tray_menu(hwnd: Hwnd) {
     unsafe {
         let menu = CreatePopupMenu();
-        let toggle_label = match state().mode {
-            Mode::Pad => wide("パッドを隠す"),
-            Mode::Hidden => wide("パッドを表示"),
-        };
-        AppendMenuW(menu, 0, MENU_TOGGLE, toggle_label.as_ptr());
+        // 先頭に現行バージョンを表示する (押せない項目)。
+        // パッドの表示/非表示はメニューから外した (ホットキーと
+        // 緊急停止ボタンで足りるため)
+        let ver_label = wide(&format!("touch-cursor v{}", env!("CARGO_PKG_VERSION")));
+        AppendMenuW(menu, 0x0003, 0, ver_label.as_ptr()); // MF_DISABLED | MF_GRAYED
+        AppendMenuW(menu, 0x0800, 0, std::ptr::null()); // セパレータ
         AppendMenuW(menu, 0, MENU_CALIB, wide("キャリブレーション").as_ptr());
         AppendMenuW(menu, 0, MENU_UPDATE, wide("アップデートを確認").as_ptr());
         AppendMenuW(menu, 0, MENU_QUIT, wide("終了").as_ptr());
@@ -830,13 +830,6 @@ fn tray_menu(hwnd: Hwnd) {
         );
         DestroyMenu(menu);
         match cmd as usize {
-            MENU_TOGGLE => {
-                let next = match state().mode {
-                    Mode::Pad => Mode::Hidden,
-                    Mode::Hidden => Mode::Pad,
-                };
-                set_mode(hwnd, next);
-            }
             MENU_CALIB => open_calibration(hwnd),
             MENU_UPDATE => check_update(hwnd),
             MENU_QUIT => {
