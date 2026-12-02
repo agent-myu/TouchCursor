@@ -728,8 +728,12 @@ fn contact_move(hwnd: Hwnd, id: u32, x: f32, y: f32) {
                 let ny = (st.cursor_y * 65535.0 / (sh - 1) as f32).round() as i32;
                 send_mouse(nx, ny, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE);
                 apply_hole(hwnd, false); // 穴をカーソルに追随させる (ホバー/ホイール用)
-                // ダブルタップ保持ドラッグ: 2回目のセッションで動き出したら押下
-                if st.drag_armed && !st.dragging && c.moved > TAP_MAX_MOVE {
+                // ドラッグ開始: (a) ダブルタップの2回目を保持して動かす、または
+                // (b) 350ms ほど止めてから動き出す (長押し気味ドラッグ)。
+                // 止めたまま 500ms 経つと右クリックになる (on_timer 側)。
+                // ウィンドウの移動・リサイズ・範囲選択はこのドラッグで掴む。
+                let held = unsafe { GetTickCount64() }.saturating_sub(st.session_start);
+                if !st.dragging && c.moved > TAP_MAX_MOVE && (st.drag_armed || held >= 350) {
                     st.dragging = true;
                     mouse_left(hwnd, true);
                 }
