@@ -16,6 +16,9 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
+      - name: Test (pure logic)
+        run: cargo test --lib
+
       - name: Build
         run: cargo build --release
 

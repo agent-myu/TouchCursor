@@ -1,0 +1,198 @@
+//! 純粋ロジック (Windows 非依存)。単体テストの対象。
+//! ジェスチャの物差しは SPEC.md が正で、ここの定数と計算が実装側の正。
+//! main.rs のハンドラは必ずここの関数を通す (テストと実装をズラさない)。
+
+/// タップとみなす接地時間の上限 (固定値。キャリブレーション対象外)
+pub const TAP_MAX_MS: u64 = 600;
+
+/// 設定一式。ini のキーと 1:1 に対応する。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Settings {
+    /// 仲裁ウィンドウ (ダブルタップ間隔 = クリックの保留時間)
+    pub arb_window_ms: u64,
+    /// 長押し = 右クリックの判定時間
+    pub longpress_ms: u64,
+    /// カーソル移動の倍率
+    pub gain: f32,
+    /// デッドゾーン量 (タッチ中のブレを移動に使わない距離)
+    pub tap_max_move_px: f32,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            arb_window_ms: 300,
+            longpress_ms: 500,
+            gain: 1.9,
+            tap_max_move_px: 30.0,
+        }
+    }
+}
+
+/// ini 読み込み時の安全範囲へ丸める
+pub fn clamp_settings(s: &mut Settings) {
+    s.arb_window_ms = s.arb_window_ms.clamp(150, 600);
+    s.longpress_ms = s.longpress_ms.clamp(250, 1200);
+    s.gain = s.gain.clamp(0.8, 3.5);
+    s.tap_max_move_px = s.tap_max_move_px.clamp(10.0, 80.0);
+}
+
+/// ini テキストを解釈する。既定値から始め、知っているキーだけ上書きし、
+/// 解釈できない行・値は黙って無視する (手書き編集で壊れないように)。
+pub fn parse_settings(text: &str) -> Settings {
+    let mut s = Settings::default();
+    for line in text.lines() {
+        let Some((key, val)) = line.split_once('=') else {
+            continue;
+        };
+        let val = val.trim();
+        match key.trim() {
+            "arb_window_ms" => {
+                if let Ok(v) = val.parse() {
+                    s.arb_window_ms = v;
+                }
+            }
+            "longpress_ms" => {
+                if let Ok(v) = val.parse() {
+                    s.longpress_ms = v;
+                }
+            }
+            "gain" => {
+                if let Ok(v) = val.parse() {
+                    s.gain = v;
+                }
+            }
+            "tap_max_move_px" => {
+                if let Ok(v) = val.parse() {
+                    s.tap_max_move_px = v;
+                }
+            }
+            _ => {}
+        }
+    }
+    clamp_settings(&mut s);
+    s
+}
+
+/// ini へ書き出す形式 (save_settings と同じ並び・書式)
+pub fn settings_to_string(s: &Settings) -> String {
+    format!(
+        "arb_window_ms={}\nlongpress_ms={}\ngain={:.2}\ntap_max_move_px={:.0}\n",
+        s.arb_window_ms, s.longpress_ms, s.gain, s.tap_max_move_px
+    )
+}
+
+// ---------- キャリブレーションの集計 ----------
+
+/// 仲裁ウィンドウ = ダブルタップ間隔の最大値 + 余裕60ms (200〜500ms)
+pub fn arb_from_interval(max_interval_ms: u64) -> u64 {
+    (max_interval_ms + 60).clamp(200, 500)
+}
+
+/// 長押し判定 = 実測した最短ホールドの 0.9 倍 (300〜900ms)
+pub fn longpress_from_hold(min_hold_ms: u64) -> u64 {
+    ((min_hold_ms as f32 * 0.9) as u64).clamp(300, 900)
+}
+
+/// デッドゾーン = タップ中のブレとドラッグ開始前のブレの大きい方 + 12px
+/// (15〜70px)。タッチ中の自然なブレをカーソル移動に使わないための量
+pub fn deadzone_from_jitter(tap_max_px: f32, drag_max_px: f32) -> f32 {
+    (tap_max_px.max(drag_max_px) + 12.0).clamp(15.0, 70.0)
+}
+
+// ---------- ジェスチャ分類 ----------
+
+/// タップ成立: 接地が TAP_MAX_MS 以内・動いていない・1本指だけ
+pub fn is_tap(held_ms: u64, session_moved: bool, max_contacts: usize) -> bool {
+    held_ms <= TAP_MAX_MS && !session_moved && max_contacts == 1
+}
+
+/// 移動量がデッドゾーンを超えたか (超えたら「意図した移動」)
+pub fn exceeds_deadzone(moved_px: f32, tap_max_move_px: f32) -> bool {
+    moved_px > tap_max_move_px
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_full_ini() {
+        let s = parse_settings(
+            "arb_window_ms=350\nlongpress_ms=450\ngain=2.40\ntap_max_move_px=42\n",
+        );
+        assert_eq!(s.arb_window_ms, 350);
+        assert_eq!(s.longpress_ms, 450);
+        assert_eq!(s.gain, 2.40);
+        assert_eq!(s.tap_max_move_px, 42.0);
+    }
+
+    #[test]
+    fn parse_empty_is_default() {
+        assert_eq!(parse_settings(""), Settings::default());
+    }
+
+    #[test]
+    fn parse_ignores_junk_and_unknown_keys() {
+        let s = parse_settings("hello\nfoo=bar\ngain=abc\narb_window_ms = 280\n");
+        assert_eq!(s.arb_window_ms, 280);
+        assert_eq!(s.gain, Settings::default().gain);
+    }
+
+    #[test]
+    fn parse_clamps_out_of_range() {
+        let s = parse_settings(
+            "arb_window_ms=9999\nlongpress_ms=10\ngain=0.1\ntap_max_move_px=500\n",
+        );
+        assert_eq!(s.arb_window_ms, 600);
+        assert_eq!(s.longpress_ms, 250);
+        assert_eq!(s.gain, 0.8);
+        assert_eq!(s.tap_max_move_px, 80.0);
+    }
+
+    #[test]
+    fn settings_roundtrip() {
+        let s = Settings {
+            arb_window_ms: 333,
+            longpress_ms: 480,
+            gain: 2.25,
+            tap_max_move_px: 37.0,
+        };
+        assert_eq!(parse_settings(&settings_to_string(&s)), s);
+    }
+
+    #[test]
+    fn arb_window_from_intervals() {
+        assert_eq!(arb_from_interval(240), 300); // 240+60
+        assert_eq!(arb_from_interval(100), 200); // 下限クランプ
+        assert_eq!(arb_from_interval(600), 500); // 上限クランプ
+    }
+
+    #[test]
+    fn longpress_from_holds() {
+        assert_eq!(longpress_from_hold(500), 450); // 0.9倍
+        assert_eq!(longpress_from_hold(200), 300); // 下限クランプ
+        assert_eq!(longpress_from_hold(2000), 900); // 上限クランプ
+    }
+
+    #[test]
+    fn deadzone_from_jitter_cases() {
+        assert_eq!(deadzone_from_jitter(5.0, 9.0), 21.0); // 大きい方+12
+        assert_eq!(deadzone_from_jitter(0.0, 0.0), 15.0); // 下限クランプ
+        assert_eq!(deadzone_from_jitter(100.0, 0.0), 70.0); // 上限クランプ
+    }
+
+    #[test]
+    fn tap_classification() {
+        assert!(is_tap(600, false, 1)); // 境界ちょうどは成立
+        assert!(!is_tap(601, false, 1)); // 時間超過
+        assert!(!is_tap(100, true, 1)); // 動いた
+        assert!(!is_tap(100, false, 2)); // 2本指はタップでない
+    }
+
+    #[test]
+    fn deadzone_boundary() {
+        assert!(!exceeds_deadzone(30.0, 30.0)); // ちょうどは超えていない
+        assert!(exceeds_deadzone(30.1, 30.0));
+    }
+}

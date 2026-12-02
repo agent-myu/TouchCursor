@@ -1,5 +1,5 @@
 #![windows_subsystem = "windows"]
-// touch-cursor v0.2 — 仕様は SPEC.md
+// touch-cursor — 仕様は SPEC.md、純粋ロジックと単体テストは src/logic.rs
 // - トレイアイコン常駐、タップでパッド表示/隠す
 // - パッド: ドラッグ=相対カーソル移動(自前カーソル描画+実カーソル同期)
 //           タップ=左クリック / 長押し=右クリック / 2本指上下=ホイール
@@ -18,7 +18,6 @@ type Lresult = isize;
 
 const WM_DESTROY: u32 = 0x0002;
 const WM_PAINT: u32 = 0x000F;
-const WM_LBUTTONDOWN: u32 = 0x0201;
 const WM_LBUTTONUP: u32 = 0x0202;
 const WM_RBUTTONUP: u32 = 0x0205;
 const WM_CONTEXTMENU: u32 = 0x007B;
@@ -28,11 +27,6 @@ const WM_POINTERUP: u32 = 0x0247;
 const PT_TOUCH: u32 = 2;
 const WM_HOTKEY: u32 = 0x0312;
 // システムカーソル
-const IDC_SIZEWE: usize = 32644;
-const IDC_SIZENS: usize = 32645;
-const IDC_SIZEALL: usize = 32646;
-const IDC_SIZENWSE: usize = 32642;
-const IDC_SIZENESW: usize = 32643;
 const WM_TIMER: u32 = 0x0113;
 const WM_TRAYICON: u32 = 0x0401;
 
@@ -42,9 +36,6 @@ const WS_EX_LAYERED: u32 = 0x0008_0000;
 const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
 const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
 
-const TOUCHEVENTF_MOVE: u32 = 0x0001;
-const TOUCHEVENTF_DOWN: u32 = 0x0002;
-const TOUCHEVENTF_UP: u32 = 0x0004;
 
 const INPUT_MOUSE: u32 = 0;
 const MOUSEEVENTF_MOVE: u32 = 0x0001;
@@ -65,11 +56,8 @@ const HOTKEY_QUIT: i32 = 2;
 
 const SW_HIDE: i32 = 0;
 const SW_SHOWNOACTIVATE: i32 = 4;
-const SWP_NOMOVE: u32 = 0x0002;
-const SWP_NOSIZE: u32 = 0x0001;
 const SWP_NOACTIVATE: u32 = 0x0010;
 const HWND_TOPMOST: Hwnd = -1;
-const LWA_ALPHA: u32 = 0x0000_0002;
 const IDC_ARROW: usize = 32512;
 const IDI_APPLICATION: usize = 32512;
 const DT_CENTER: u32 = 0x0000_0001;
@@ -111,28 +99,7 @@ struct Rect {
     bottom: i32,
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct PointerTouchInfo {
-    pointer_info: PointerInfo,
-    touch_flags: u32,
-    touch_mask: u32,
-    rc_contact: Rect,
-    rc_contact_raw: Rect,
-    orientation: u32,
-    pressure: u32,
-}
 
-const POINTER_FLAG_INRANGE: u32 = 0x0000_0002;
-const POINTER_FLAG_INCONTACT: u32 = 0x0000_0004;
-const POINTER_FLAG_PRIMARY: u32 = 0x0000_2000;
-const POINTER_FLAG_DOWN: u32 = 0x0001_0000;
-const POINTER_FLAG_UP: u32 = 0x0004_0000;
-const TOUCH_MASK_CONTACTAREA: u32 = 0x0000_0001;
-const TOUCH_MASK_PRESSURE: u32 = 0x0000_0004;
-const TOUCH_FEEDBACK_NONE: u32 = 3;
-
-static mut TOUCH_INJ_OK: bool = false;
 
 #[repr(C)]
 struct Msg {
@@ -281,7 +248,6 @@ extern "system" {
     ) -> Hwnd;
     fn DefWindowProcW(hwnd: Hwnd, msg: u32, w: usize, l: isize) -> Lresult;
     fn ShowWindow(hwnd: Hwnd, cmd: i32) -> i32;
-    fn UpdateWindow(hwnd: Hwnd) -> i32;
     fn GetMessageW(msg: *mut Msg, hwnd: Hwnd, min: u32, max: u32) -> i32;
     fn TranslateMessage(msg: *const Msg) -> i32;
     fn DispatchMessageW(msg: *const Msg) -> Lresult;
@@ -289,10 +255,7 @@ extern "system" {
     fn DestroyWindow(hwnd: Hwnd) -> i32;
     fn SetWindowPos(hwnd: Hwnd, after: Hwnd, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
     fn GetSystemMetrics(index: i32) -> i32;
-    fn SetLayeredWindowAttributes(hwnd: Hwnd, key: u32, alpha: u8, flags: u32) -> i32;
     fn GetPointerInfo(pointer_id: u32, info: *mut PointerInfo) -> i32;
-    fn InitializeTouchInjection(max_count: u32, mode: u32) -> i32;
-    fn InjectTouchInput(count: u32, info: *const PointerTouchInfo) -> i32;
     fn SendInput(count: u32, inputs: *const Input, size: i32) -> u32;
     fn LoadCursorW(instance: Hinstance, name: usize) -> isize;
     fn LoadIconW(instance: Hinstance, name: usize) -> isize;
@@ -315,11 +278,7 @@ extern "system" {
     fn SetForegroundWindow(hwnd: Hwnd) -> i32;
     fn GetCursorPos(pt: *mut Point) -> i32;
     fn ScreenToClient(hwnd: Hwnd, pt: *mut Point) -> i32;
-    fn SetCursorPos(x: i32, y: i32) -> i32;
-    fn WindowFromPoint(pt: Point) -> Hwnd;
     fn GetDesktopWindow() -> Hwnd;
-    fn SendMessageTimeoutW(hwnd: Hwnd, msg: u32, w: usize, l: isize, flags: u32, timeout: u32, result: *mut usize) -> isize;
-    fn SetCursor(hcursor: isize) -> isize;
     fn SetWindowRgn(hwnd: Hwnd, rgn: isize, redraw: i32) -> i32;
     fn MessageBoxW(hwnd: Hwnd, text: *const u16, caption: *const u16, typ: u32) -> i32;
     fn DrawTextW(hdc: isize, text: *const u16, count: i32, rect: *mut Rect, format: u32) -> i32;
@@ -385,9 +344,6 @@ extern "system" {
         face: *const u16,
     ) -> isize;
     fn SelectObject(hdc: isize, obj: isize) -> isize;
-    fn Polygon(hdc: isize, points: *const Point, count: i32) -> i32;
-    fn Ellipse(hdc: isize, x1: i32, y1: i32, x2: i32, y2: i32) -> i32;
-    fn CreatePen(style: i32, width: i32, color: u32) -> isize;
     fn CreateRectRgn(x1: i32, y1: i32, x2: i32, y2: i32) -> isize;
     fn CombineRgn(dst: isize, src1: isize, src2: isize, mode: i32) -> i32;
     fn CreateCompatibleDC(hdc: isize) -> isize;
@@ -413,10 +369,7 @@ fn wide(s: &str) -> Vec<u16> {
 }
 
 // ---------- 設定 ----------
-const GAIN: f32 = 1.9;
-const TAP_MAX_MS: u64 = 600;
-const TAP_MAX_MOVE: f32 = 30.0;
-const LONGPRESS_MS: u64 = 500; // 長押し = 右クリック
+// 既定値と物差しは touch_cursor::logic が正 (単体テストの対象)
 
 // ---------- 設定ファイル (exe と同じフォルダの <exe名>.ini) ----------
 fn settings_path() -> std::path::PathBuf {
@@ -433,44 +386,23 @@ fn load_settings() {
     let Ok(text) = std::fs::read_to_string(settings_path()) else {
         return;
     };
+    let s = touch_cursor::logic::parse_settings(&text);
     let st = state();
-    for line in text.lines() {
-        let Some((key, val)) = line.split_once('=') else {
-            continue;
-        };
-        match key.trim() {
-            "arb_window_ms" => {
-                if let Ok(v) = val.trim().parse::<u64>() {
-                    st.arb_window = v.clamp(150, 600);
-                }
-            }
-            "longpress_ms" => {
-                if let Ok(v) = val.trim().parse::<u64>() {
-                    st.longpress_ms = v.clamp(250, 1200);
-                }
-            }
-            "gain" => {
-                if let Ok(v) = val.trim().parse::<f32>() {
-                    st.gain = v.clamp(0.8, 3.5);
-                }
-            }
-            "tap_max_move_px" => {
-                if let Ok(v) = val.trim().parse::<f32>() {
-                    st.tap_max_move = v.clamp(10.0, 80.0);
-                }
-            }
-            _ => {}
-        }
-    }
+    st.arb_window = s.arb_window_ms;
+    st.longpress_ms = s.longpress_ms;
+    st.gain = s.gain;
+    st.tap_max_move = s.tap_max_move_px;
 }
 
 fn save_settings() {
     let st = state();
-    let text = format!(
-        "arb_window_ms={}\nlongpress_ms={}\ngain={:.2}\ntap_max_move_px={:.0}\n",
-        st.arb_window, st.longpress_ms, st.gain, st.tap_max_move
-    );
-    let _ = std::fs::write(settings_path(), text);
+    let s = touch_cursor::logic::Settings {
+        arb_window_ms: st.arb_window,
+        longpress_ms: st.longpress_ms,
+        gain: st.gain,
+        tap_max_move_px: st.tap_max_move,
+    };
+    let _ = std::fs::write(settings_path(), touch_cursor::logic::settings_to_string(&s));
 }
 const WHEEL_STEP_PX: f32 = 28.0;
 const SMOKE_ALPHA: u32 = 18; // 背景のα (ピクセル単位αでほぼ透明に)
@@ -510,13 +442,11 @@ struct State {
     deadzone: bool,    // 2回目タッチの微小移動を無視している間
 
     dragging: bool,    // 左ボタンを押下中 (D&D)
-    last_shape_check: u64,
     hole_cx: i32,      // 常駐の穴 (ホバー用) の中心
     hole_cy: i32,
     icon_on: isize,
     icon_off: isize,
     icon_upd: isize,
-    main_hwnd: Hwnd,
 }
 
 /// カーソル周りに小さな穴を常時開ける。下のアプリへマウス移動
@@ -588,45 +518,6 @@ fn mouse_left(hwnd: Hwnd, down: bool) {
     unsafe { Sleep(10) };
 }
 
-/// タップは「タッチ」として注入する。OS が本物のタップと見なせば
-/// テキスト欄で仮想キーボードが立ち上がる。注入点はカーソル位置で、
-/// 常駐の穴を通して下のアプリへ届く。失敗時はマウスクリックに落とす。
-fn touch_tap(hwnd: Hwnd) {
-    if !unsafe { TOUCH_INJ_OK } {
-        click(hwnd, false);
-        return;
-    }
-    apply_hole(hwnd, true);
-    let st = state();
-    let pt = Point {
-        x: st.cursor_x.round() as i32,
-        y: st.cursor_y.round() as i32,
-    };
-    let mk = |flags: u32| PointerTouchInfo {
-        pointer_info: PointerInfo {
-            pointer_type: PT_TOUCH,
-            pointer_id: 777,
-            pointer_flags: flags,
-            pt_pixel: pt,
-            ..Default::default()
-        },
-        touch_flags: 0,
-        touch_mask: TOUCH_MASK_CONTACTAREA | TOUCH_MASK_PRESSURE,
-        rc_contact: Rect { left: pt.x - 4, top: pt.y - 4, right: pt.x + 4, bottom: pt.y + 4 },
-        rc_contact_raw: Rect { left: pt.x - 4, top: pt.y - 4, right: pt.x + 4, bottom: pt.y + 4 },
-        orientation: 90,
-        pressure: 512,
-    };
-    let down = mk(POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_PRIMARY | POINTER_FLAG_DOWN);
-    let ok = unsafe { InjectTouchInput(1, &down) };
-    if ok == 0 {
-        click(hwnd, false);
-        return;
-    }
-    unsafe { Sleep(40) };
-    let up = mk(POINTER_FLAG_PRIMARY | POINTER_FLAG_UP);
-    unsafe { InjectTouchInput(1, &up) };
-}
 
 /// クリックはカーソル周りの常駐の穴を通して下のアプリへ届ける。
 /// オーバーレイ自体は表示したままなのでチラつかない。
@@ -856,7 +747,7 @@ fn set_mode(hwnd: Hwnd, mode: Mode) {
                 apply_hole(hwnd, true);
             }
             Mode::Hidden => {
-                unsafe { SetWindowRgn(hwnd, 0, 1) };
+                SetWindowRgn(hwnd, 0, 1);
                 ShowWindow(hwnd, SW_HIDE);
             }
         }
@@ -942,7 +833,7 @@ fn contact_move(hwnd: Hwnd, id: u32, x: f32, y: f32) {
         let dx = x - c.x;
         let dy = y - c.y;
         c.moved += dx.abs() + dy.abs();
-        if c.moved > st.tap_max_move {
+        if touch_cursor::logic::exceeds_deadzone(c.moved, st.tap_max_move) {
             st.session_moved = true;
         }
         c.x = x;
@@ -954,7 +845,7 @@ fn contact_move(hwnd: Hwnd, id: u32, x: f32, y: f32) {
                 // 「狙った点」のまま (2回目なら押下してドラッグ開始)。
                 // 溜めた移動は捨てる (先に動かしてから掴むと狙いがズレる)
                 if st.deadzone {
-                    if c.moved > st.tap_max_move {
+                    if touch_cursor::logic::exceeds_deadzone(c.moved, st.tap_max_move) {
                         st.deadzone = false;
                         if !st.dragging && st.drag_armed {
                             st.dragging = true;
@@ -977,7 +868,7 @@ fn contact_move(hwnd: Hwnd, id: u32, x: f32, y: f32) {
                     // ドラッグ開始は (a) ダブルタップの2回目を保持して動かす方式のみ
                     // ((b)「止めてから動く」は v0.7.4 で廃止。右クリックとの競合と
                     // 枠掴みのクセの原因だったため)
-                    if !st.dragging && c.moved > st.tap_max_move && st.drag_armed {
+                    if !st.dragging && touch_cursor::logic::exceeds_deadzone(c.moved, st.tap_max_move) && st.drag_armed {
                         st.dragging = true;
                         clear_pending(hwnd); // ドラッグ確定: 保留中のクリックは捨てる
                         mouse_left(hwnd, true);
@@ -1046,9 +937,7 @@ fn contact_up(hwnd: Hwnd, id: u32, now: u64) {
     }
     let held = now - st.session_start;
     if st.mode == Mode::Pad
-        && held <= TAP_MAX_MS
-        && !st.session_moved
-        && st.session_max_contacts == 1
+        && touch_cursor::logic::is_tap(held, st.session_moved, st.session_max_contacts)
     {
         if st.drag_armed {
             // 2回目もタップだった = ダブルクリックとして2回まとめて送る
@@ -1116,7 +1005,7 @@ fn on_timer(hwnd: Hwnd) {
     if st.contacts.len() == 1 {
         if now - st.session_start >= st.longpress_ms {
             let c = st.contacts.values().next().unwrap();
-            if c.moved <= st.tap_max_move {
+            if !touch_cursor::logic::exceeds_deadzone(c.moved, st.tap_max_move) {
                 st.session_consumed = true;
                 click(hwnd, true);
             }
@@ -1522,6 +1411,9 @@ fn open_calibration(main: Hwnd) {
         let hinst = GetModuleHandleW(std::ptr::null());
         if !CALIB_CLASS_DONE {
             CALIB_CLASS_DONE = true;
+            // クラス名は変数に束ねて RegisterClassW まで生かす
+            // (一時 Vec のポインタを渡すと解放済みメモリを指すため)
+            let class_name = wide("TouchCursorCalib");
             let wc = WndClassW {
                 style: 0,
                 lpfn_wnd_proc: Some(calib_wndproc),
@@ -1532,7 +1424,7 @@ fn open_calibration(main: Hwnd) {
                 h_cursor: LoadCursorW(0, IDC_ARROW),
                 hbr_background: 0,
                 lpsz_menu_name: std::ptr::null(),
-                lpsz_class_name: wide("TouchCursorCalib").as_ptr(),
+                lpsz_class_name: class_name.as_ptr(),
             };
             RegisterClassW(&wc);
         }
@@ -1568,22 +1460,22 @@ fn calib_finish_step(c: &mut Calib) {
     match c.step {
         2 => {
             let mx = c.intervals.iter().max().copied().unwrap_or(300);
-            c.new_arb = (mx + 60).clamp(200, 500);
+            c.new_arb = touch_cursor::logic::arb_from_interval(mx);
         }
         3 => {
-            let mn = c.holds.iter().min().copied().unwrap_or(500) as f32;
-            c.new_longpress = ((mn * 0.9) as u64).clamp(300, 900);
+            let mn = c.holds.iter().min().copied().unwrap_or(500);
+            c.new_longpress = touch_cursor::logic::longpress_from_hold(mn);
         }
         4 => {
             // 仲裁ウィンドウはダブルタップとドラッグの間隔の大きい方に合わせる
             if let Some(mx) = c.drag_intervals.iter().max().copied() {
-                c.new_arb = c.new_arb.max((mx + 60).clamp(200, 500));
+                c.new_arb = c.new_arb.max(touch_cursor::logic::arb_from_interval(mx));
             }
             // デッドゾーン量は「タップ中のブレ」と「ドラッグ開始前のブレ」の
             // 大きい方 + 余裕で決める (タッチ中の小さな移動は使わない)
             let tap_mx = c.tap_moves.iter().copied().fold(0.0f32, f32::max);
             let drag_mx = c.drag_drifts.iter().copied().fold(0.0f32, f32::max);
-            c.new_tap_move = (tap_mx.max(drag_mx) + 12.0).clamp(15.0, 70.0);
+            c.new_tap_move = touch_cursor::logic::deadzone_from_jitter(tap_mx, drag_mx);
         }
         _ => {}
     }
@@ -1939,20 +1831,18 @@ fn main() {
             pending_deadline: 0,
             post_up_left: 0,
             drag_armed: false,
-            arb_window: 300,
-            longpress_ms: LONGPRESS_MS,
-            gain: GAIN,
-            tap_max_move: TAP_MAX_MOVE,
+            arb_window: touch_cursor::logic::Settings::default().arb_window_ms,
+            longpress_ms: touch_cursor::logic::Settings::default().longpress_ms,
+            gain: touch_cursor::logic::Settings::default().gain,
+            tap_max_move: touch_cursor::logic::Settings::default().tap_max_move_px,
             deadzone: false,
 
             dragging: false,
-            last_shape_check: 0,
             hole_cx: -10000,
             hole_cy: -10000,
             icon_on: 0,
             icon_off: 0,
             icon_upd: 0,
-            main_hwnd: hwnd,
         });
         {
             let st = state();
@@ -1960,7 +1850,7 @@ fn main() {
             st.icon_off = load_ico(ICON_OFF);
             st.icon_upd = load_ico(ICON_UPD);
             if st.icon_on == 0 {
-                st.icon_on = unsafe { LoadIconW(0, IDI_APPLICATION) };
+                st.icon_on = LoadIconW(0, IDI_APPLICATION);
             }
             if st.icon_off == 0 {
                 st.icon_off = st.icon_on;
