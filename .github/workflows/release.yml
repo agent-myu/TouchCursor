@@ -1,0 +1,35 @@
+name: release
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  build:
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build
+        run: cargo build --release
+
+      - name: Create or update release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ("${{ github.ref_type }}" -eq "tag") {
+            $tag = "${{ github.ref_name }}"
+          } else {
+            $tag = "v0.1.0"
+          }
+          gh release create $tag target/release/touch-cursor.exe --title "touch-cursor $tag" --notes "touch-cursor release ($tag)" 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            gh release upload $tag target/release/touch-cursor.exe --clobber
+          }
