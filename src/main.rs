@@ -363,6 +363,9 @@ struct State {
     wheel_acc: f32,
     cursor_x: f32,
     cursor_y: f32,
+    last_tap_end: u64,
+    drag_armed: bool, // ダブルタップの2回目セッション
+    dragging: bool,    // 左ボタンを押下中 (D&D)
     main_hwnd: Hwnd,
 }
 
@@ -399,6 +402,23 @@ fn send_mouse(dx: i32, dy: i32, data: i32, flags: u32) {
     };
     unsafe {
         SendInput(1, &input, std::mem::size_of::<Input>() as i32);
+    }
+}
+
+/// 左ボタンの押下/解放だけを送る (D&D 用)。穴あけは click と同じ。
+fn mouse_left(hwnd: Hwnd, down: bool) {
+    let mut cur = Point::default();
+    unsafe { GetCursorPos(&mut cur) };
+    unsafe {
+        let (sw, sh) = (GetSystemMetrics(0), GetSystemMetrics(1));
+        let full = CreateRectRgn(0, 0, sw, sh);
+        let hole = CreateRectRgn(cur.x - 6, cur.y - 6, cur.x + 6, cur.y + 6);
+        CombineRgn(full, full, hole, RGN_DIFF);
+        DeleteObject(hole);
+        SetWindowRgn(hwnd, full, 1);
+        send_mouse(0, 0, 0, if down { MOUSEEVENTF_LEFTDOWN } else { MOUSEEVENTF_LEFTUP });
+        Sleep(10);
+        SetWindowRgn(hwnd, 0, 1);
     }
 }
 
@@ -551,6 +571,8 @@ fn on_touch(hwnd: Hwnd, count: usize, handle: isize) {
                 st.session_moved = false;
                 st.session_consumed = false;
                 st.wheel_acc = 0.0;
+                st.drag_armed = st.mode == Mode::Pad && now.saturating_sub(st.last_tap_end) <= 350;
+                st.dragging = false;
                 unsafe { SetTimer(hwnd, 1, 80, 0) };
             }
             st.contacts.insert(ti.dw_id, Contact { x, y, moved: 0.0 });
@@ -582,6 +604,11 @@ fn on_touch(hwnd: Hwnd, count: usize, handle: isize) {
                         let nx = (st.cursor_x * 65535.0 / (sw - 1) as f32).round() as i32;
                         let ny = (st.cursor_y * 65535.0 / (sh - 1) as f32).round() as i32;
                         send_mouse(nx, ny, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE);
+                        // ダブルタップ保持ドラッグ: 2回目のセッションで動き出したら押下
+                        if st.drag_armed && !st.dragging && c.moved > TAP_MAX_MOVE {
+                            st.dragging = true;
+                            mouse_left(hwnd, true);
+                        }
                     } else if n == 2 {
                         st.wheel_acc += dy / 2.0;
                         while st.wheel_acc <= -WHEEL_STEP_PX {
@@ -602,6 +629,12 @@ fn on_touch(hwnd: Hwnd, count: usize, handle: isize) {
                 continue;
             }
             unsafe { KillTimer(hwnd, 1) };
+            if st.dragging {
+                // D&D 終了: 左ボタンを解放
+                st.dragging = false;
+                mouse_left(hwnd, false);
+                continue;
+            }
             if st.session_consumed {
                 continue;
             }
@@ -612,6 +645,7 @@ fn on_touch(hwnd: Hwnd, count: usize, handle: isize) {
                 && st.session_max_contacts == 1
             {
                 click(hwnd, false);
+                state().last_tap_end = now;
             }
         }
     }
@@ -621,7 +655,7 @@ fn on_touch(hwnd: Hwnd, count: usize, handle: isize) {
 fn on_timer(hwnd: Hwnd) {
     let now = unsafe { GetTickCount64() };
     let st = state();
-    if st.mode != Mode::Pad || st.session_consumed {
+    if st.mode != Mode::Pad || st.session_consumed || st.dragging {
         return;
     }
     if st.contacts.len() == 1 && now - st.session_start >= LONGPRESS_MS {
@@ -965,6 +999,9 @@ fn main() {
             wheel_acc: 0.0,
             cursor_x: 0.0,
             cursor_y: 0.0,
+            last_tap_end: 0,
+            drag_armed: false,
+            dragging: false,
             main_hwnd: hwnd,
         });
         RegisterTouchWindow(hwnd, 0);
