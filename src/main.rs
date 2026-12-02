@@ -456,7 +456,7 @@ struct State {
     cursor_y: f32,
     last_tap_end: u64,
     drag_armed: bool, // ダブルタップの2回目セッション
-    hold_ready: bool, // 動かさず 350ms 止めた (この後の移動はドラッグになる)
+
     dragging: bool,    // 左ボタンを押下中 (D&D)
     last_shape_check: u64,
     hole_cx: i32,      // 常駐の穴 (ホバー用) の中心
@@ -898,9 +898,14 @@ fn contact_down(hwnd: Hwnd, id: u32, x: f32, y: f32, now: u64) {
         st.session_consumed = false;
         st.wheel_acc = 0.0;
         st.drag_armed = st.mode == Mode::Pad && now.saturating_sub(st.last_tap_end) <= 350;
-        st.hold_ready = false;
         st.dragging = false;
         unsafe { SetTimer(hwnd, 1, 80, 0) };
+        // 枠・タイトルバーの上での (a) 2回目タッチは、その場で即押下して掴む
+        // (動き出してから押下すると位置がずれて細い枠を外すため)
+        if st.drag_armed && is_grab_ht(nc_hit_at_cursor()) {
+            st.dragging = true;
+            mouse_left(hwnd, true);
+        }
     }
     st.contacts.insert(id, Contact { x, y, moved: 0.0 });
     let n = st.contacts.len();
@@ -934,11 +939,10 @@ fn contact_move(hwnd: Hwnd, id: u32, x: f32, y: f32) {
                 let ny = (st.cursor_y * 65535.0 / (sh - 1) as f32).round() as i32;
                 send_mouse(nx, ny, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE);
                 apply_hole(hwnd, false); // 穴をカーソルに追随させる (ホバー/ホイール用)
-                // ドラッグ開始: (a) ダブルタップの2回目を保持して動かす、または
-                // (b) 「動かさずに」350ms 止めてから動き出す (hold_ready, on_timer で立てる)。
-                // 移動の途中で止まった場合は hold_ready が立たないので、
-                // カーソル移動の続きを勝手に掴みに変えることはない。
-                if !st.dragging && c.moved > TAP_MAX_MOVE && (st.drag_armed || st.hold_ready) {
+                // ドラッグ開始は (a) ダブルタップの2回目を保持して動かす方式のみ
+                // ((b)「止めてから動く」は v0.7.4 で廃止。右クリックとの競合と
+                // 枠掴みのクセの原因だったため)
+                if !st.dragging && c.moved > TAP_MAX_MOVE && st.drag_armed {
                     st.dragging = true;
                     mouse_left(hwnd, true);
                 }
@@ -992,15 +996,6 @@ fn on_timer(hwnd: Hwnd) {
         return;
     }
     if st.contacts.len() == 1 {
-        // 動かさず 350ms 止めたら「この後の移動はドラッグ」の合図を立てる
-        if !st.session_moved && now - st.session_start >= 350 {
-            st.hold_ready = true;
-            // 枠・タイトルバーの上なら、その場で即押下して掴む (位置がずれない)
-            if !st.dragging && is_grab_ht(nc_hit_at_cursor()) {
-                st.dragging = true;
-                mouse_left(hwnd, true);
-            }
-        }
         if now - st.session_start >= LONGPRESS_MS {
             let c = st.contacts.values().next().unwrap();
             if c.moved <= TAP_MAX_MOVE {
@@ -1389,7 +1384,7 @@ fn main() {
             cursor_y: 0.0,
             last_tap_end: 0,
             drag_armed: false,
-            hold_ready: false,
+
             dragging: false,
             last_shape_check: 0,
             hole_cx: -10000,
