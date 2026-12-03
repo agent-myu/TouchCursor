@@ -256,6 +256,7 @@ extern "system" {
     fn DestroyWindow(hwnd: Hwnd) -> i32;
     fn SetWindowPos(hwnd: Hwnd, after: Hwnd, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
     fn GetSystemMetrics(index: i32) -> i32;
+    fn GetDpiForSystem() -> u32;
     fn GetPointerInfo(pointer_id: u32, info: *mut PointerInfo) -> i32;
     fn SendInput(count: u32, inputs: *const Input, size: i32) -> u32;
     fn LoadCursorW(instance: Hinstance, name: usize) -> isize;
@@ -1687,8 +1688,11 @@ struct SettingsUi {
     radio_user: Hwnd,
     radio_admin: Hwnd,
     chk_startpad: Hwnd,
+    font: isize,
 }
 static mut SETTINGS_UI: Option<SettingsUi> = None;
+/// 設定ウィンドウ用に DPI スケールして作ったフォント (make_control が使う)
+static mut UI_FONT: isize = 0;
 
 fn make_control(parent: Hwnd, class: &str, text: &str, style: u32, x: i32, y: i32, w: i32, h: i32, id: usize) -> Hwnd {
     let class_w = wide(class);
@@ -1708,7 +1712,10 @@ fn make_control(parent: Hwnd, class: &str, text: &str, style: u32, x: i32, y: i3
             GetModuleHandleW(std::ptr::null()),
             std::ptr::null_mut(),
         );
-        SendMessageW(c, WM_SETFONT, GetStockObject(17) as usize, 1); // DEFAULT_GUI_FONT
+        // DEFAULT_GUI_FONT は DPI で伸びないので、スケール済みフォントが
+        // 用意されていればそちらを使う
+        let font = if UI_FONT != 0 { UI_FONT } else { GetStockObject(17) };
+        SendMessageW(c, WM_SETFONT, font as usize, 1);
         c
     }
 }
@@ -1746,7 +1753,11 @@ fn open_settings(_main: Hwnd) {
         };
         RegisterClassW(&wc);
         let (sw, sh) = (GetSystemMetrics(0), GetSystemMetrics(1));
-        let (w, h) = (520, 316);
+        // 高 DPI では物理ピクセル固定だと小さくて切れるので、DPI 倍率で
+        // 窓・部品・フォントを丸ごと拡大する
+        let dpi_scale = GetDpiForSystem() as f32 / 96.0;
+        let sc = |v: i32| (v as f32 * dpi_scale).round() as i32;
+        let (w, h) = (sc(520), sc(316));
         let title = wide("TouchCursor 設定");
         let hwnd = CreateWindowExW(
             0,
@@ -1766,14 +1777,15 @@ fn open_settings(_main: Hwnd) {
             return;
         }
         SETTINGS_HWND = hwnd;
-        let chk_autostart = make_control(hwnd, "BUTTON", "Windows の起動時に自動で立ち上げる", BS_AUTOCHECKBOX, 16, 14, 460, 24, IDC_AUTOSTART);
-        let radio_user = make_control(hwnd, "BUTTON", "ユーザー権限で起動する", BS_AUTORADIOBUTTON | WS_GROUP, 36, 44, 440, 24, IDC_SCOPE_USER);
-        let radio_admin = make_control(hwnd, "BUTTON", "管理者権限で起動する", BS_AUTORADIOBUTTON, 36, 72, 440, 24, IDC_SCOPE_ADMIN);
-        make_control(hwnd, "STATIC", "管理者権限はタスクスケジューラへの登録です（登録・解除のときに UAC が出ます）", 0, 36, 100, 460, 18, 0);
-        let chk_startpad = make_control(hwnd, "BUTTON", "アプリ起動時にパッドを有効にする", BS_AUTOCHECKBOX, 16, 136, 460, 24, IDC_STARTPAD);
-        make_control(hwnd, "BUTTON", "デスクトップにショートカットを作成", 0, 16, 168, 300, 30, IDC_SHORTCUT);
-        make_control(hwnd, "BUTTON", "Windows のタスクバー設定を開く", 0, 16, 206, 300, 30, IDC_TASKBAR_SETTINGS);
-        make_control(hwnd, "BUTTON", "保存して閉じる", 0, 372, 238, 128, 32, IDC_SAVE);
+        UI_FONT = CreateFontW(-sc(12), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 0, 0, wide("Yu Gothic UI").as_ptr());
+        let chk_autostart = make_control(hwnd, "BUTTON", "Windows の起動時に自動で立ち上げる", BS_AUTOCHECKBOX, sc(16), sc(14), sc(460), sc(24), IDC_AUTOSTART);
+        let radio_user = make_control(hwnd, "BUTTON", "ユーザー権限で起動する", BS_AUTORADIOBUTTON | WS_GROUP, sc(36), sc(44), sc(440), sc(24), IDC_SCOPE_USER);
+        let radio_admin = make_control(hwnd, "BUTTON", "管理者権限で起動する", BS_AUTORADIOBUTTON, sc(36), sc(72), sc(440), sc(24), IDC_SCOPE_ADMIN);
+        make_control(hwnd, "STATIC", "管理者権限はタスクスケジューラへの登録です（登録・解除のときに UAC が出ます）", 0, sc(36), sc(100), sc(460), sc(18), 0);
+        let chk_startpad = make_control(hwnd, "BUTTON", "アプリ起動時にパッドを有効にする", BS_AUTOCHECKBOX, sc(16), sc(136), sc(460), sc(24), IDC_STARTPAD);
+        make_control(hwnd, "BUTTON", "デスクトップにショートカットを作成", 0, sc(16), sc(168), sc(300), sc(30), IDC_SHORTCUT);
+        make_control(hwnd, "BUTTON", "Windows のタスクバー設定を開く", 0, sc(16), sc(206), sc(300), sc(30), IDC_TASKBAR_SETTINGS);
+        make_control(hwnd, "BUTTON", "保存して閉じる", 0, sc(372), sc(238), sc(128), sc(32), IDC_SAVE);
         let st = state();
         set_check(chk_autostart, st.autostart != Autostart::Off);
         set_check(radio_user, st.autostart != Autostart::Admin);
@@ -1787,6 +1799,7 @@ fn open_settings(_main: Hwnd) {
             radio_user,
             radio_admin,
             chk_startpad,
+            font: UI_FONT,
         });
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
@@ -1868,7 +1881,12 @@ unsafe extern "system" fn settings_wndproc(hwnd: Hwnd, msg: u32, w: usize, l: is
         WM_DESTROY => {
             unsafe {
                 SETTINGS_HWND = 0;
-                SETTINGS_UI = None;
+                if let Some(ui) = SETTINGS_UI.take() {
+                    if ui.font != 0 {
+                        DeleteObject(ui.font);
+                    }
+                }
+                UI_FONT = 0;
             }
             0
         }
