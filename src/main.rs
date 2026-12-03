@@ -830,11 +830,10 @@ struct State {
     kb_fy: f32,
     hint_fx: f32,      // 説明文の位置 (作業領域比、負なら中央)
     hint_fy: f32,
-    edit_layout: bool, // レイアウト編集中か
-    edit_drag: u8,     // 編集中に掴んでいる要素 (0 なし, 1 ボタン, 2 説明文)
-    edit_id: u32,
-    edit_grab_dx: f32,
-    edit_grab_dy: f32,
+    edit_target: u8,   // 移動中の要素 (0 なし, 1 キーボードボタン, 2 説明文)
+    move_last_x: f32,  // 移動モード中の直前の指位置
+    move_last_y: f32,
+    move_acc: f32,     // このタッチで動いた量 (タップ判定用)
     edit_last_render: u64,
     deadzone: bool,    // 2回目タッチの微小移動を無視している間
 
@@ -1383,8 +1382,8 @@ fn on_pointer(hwnd: Hwnd, msg: u32, w: usize) {
     let x = info.pt_pixel.x as f32;
     let y = info.pt_pixel.y as f32;
     let now = unsafe { GetTickCount64() };
-    if state().edit_layout {
-        edit_pointer(hwnd, msg, pointer_id, x, y, now);
+    if state().edit_target != 0 {
+        move_pointer(hwnd, msg, x, y, now);
         return;
     }
     match msg {
@@ -1395,53 +1394,38 @@ fn on_pointer(hwnd: Hwnd, msg: u32, w: usize) {
     }
 }
 
-/// レイアウト編集中のポインタ処理: 要素のドラッグと、空き地タップでの終了だけ
-fn edit_pointer(hwnd: Hwnd, msg: u32, id: u32, x: f32, y: f32, now: u64) {
+/// 移動モード中のポインタ処理: パッド全体が操作面で、対象の要素が
+/// カーソルと同じ相対移動 (指の移動量 x 倍率) で動く。タップで決定して
+/// 設定画面へ戻る
+fn move_pointer(hwnd: Hwnd, msg: u32, x: f32, y: f32, now: u64) {
     let st = state();
-    let wa = work_area();
-    let (waw, wah) = ((wa.right - wa.left) as f32, (wa.bottom - wa.top) as f32);
     match msg {
         WM_POINTERDOWN => {
-            let (px, py) = (x as i32, y as i32);
-            if st.kb_show {
-                let r = kb_rect();
-                if px >= r.left && px < r.right && py >= r.top && py < r.bottom {
-                    st.edit_drag = 1;
-                    st.edit_id = id;
-                    st.edit_grab_dx = x - r.left as f32;
-                    st.edit_grab_dy = y - r.top as f32;
-                    return;
-                }
-            }
-            if st.hint_show {
-                let r = hint_box();
-                if px >= r.left && px < r.right && py >= r.top && py < r.bottom {
-                    st.edit_drag = 2;
-                    st.edit_id = id;
-                    st.edit_grab_dx = x - r.left as f32;
-                    st.edit_grab_dy = y - r.top as f32;
-                    return;
-                }
-            }
-            // 何もない所 → 編集を終える
-            st.edit_layout = false;
-            save_settings();
-            render_overlay(hwnd);
+            st.move_last_x = x;
+            st.move_last_y = y;
+            st.move_acc = 0.0;
         }
         WM_POINTERUPDATE => {
-            if st.edit_drag == 0 || id != st.edit_id {
-                return;
-            }
-            let nl = x - st.edit_grab_dx;
-            let nt = y - st.edit_grab_dy;
-            if st.edit_drag == 1 {
-                st.kb_fx = ((nl - wa.left as f32) / waw).clamp(0.0, 1.0);
-                st.kb_fy = ((nt - wa.top as f32) / wah).clamp(0.0, 1.0);
+            let (dx, dy) = (x - st.move_last_x, y - st.move_last_y);
+            st.move_last_x = x;
+            st.move_last_y = y;
+            st.move_acc += dx.abs() + dy.abs();
+            let gain = st.gain;
+            if st.edit_target == 1 {
+                let wa = work_area();
+                st.kb_fx = (st.kb_fx + dx * gain / (wa.right - wa.left) as f32).clamp(0.0, 1.0);
+                st.kb_fy = (st.kb_fy + dy * gain / (wa.bottom - wa.top) as f32).clamp(0.0, 1.0);
             } else {
-                // 説明文の基準は画面全体
+                // 中央寄せ (fx が負) のままなら、現在位置を実数化してから動かす
+                if st.hint_fx < 0.0 {
+                    let hb = hint_box();
+                    let sr0 = screen_rect();
+                    st.hint_fx = (hb.left - sr0.left) as f32 / (sr0.right - sr0.left) as f32;
+                    st.hint_fy = (hb.top - sr0.top) as f32 / (sr0.bottom - sr0.top) as f32;
+                }
                 let sr = screen_rect();
-                st.hint_fx = ((nl - sr.left as f32) / (sr.right - sr.left) as f32).clamp(0.0, 1.0);
-                st.hint_fy = ((nt - sr.top as f32) / (sr.bottom - sr.top) as f32).clamp(0.0, 1.0);
+                st.hint_fx = (st.hint_fx + dx * gain / (sr.right - sr.left) as f32).clamp(0.0, 1.0);
+                st.hint_fy = (st.hint_fy + dy * gain / (sr.bottom - sr.top) as f32).clamp(0.0, 1.0);
             }
             if now - st.edit_last_render >= 16 {
                 st.edit_last_render = now;
@@ -1449,9 +1433,16 @@ fn edit_pointer(hwnd: Hwnd, msg: u32, id: u32, x: f32, y: f32, now: u64) {
             }
         }
         WM_POINTERUP => {
-            if st.edit_drag != 0 && id == st.edit_id {
-                st.edit_drag = 0;
+            if st.move_acc < 12.0 {
+                // タップ = 決定。保存して設定画面へ戻る
+                st.edit_target = 0;
                 save_settings();
+                render_overlay(hwnd);
+                let main = unsafe { SETTINGS_MAIN };
+                if main != 0 {
+                    open_settings(main);
+                }
+            } else {
                 render_overlay(hwnd);
             }
         }
@@ -1769,19 +1760,22 @@ fn render_overlay(hwnd: Hwnd) {
         DeleteObject(kwhite);
         }
 
-        // レイアウト編集中は、要素に枠を付けて案内を出す
-        if state().edit_layout {
+        // 移動モード中は、対象の要素に枠を付けて案内を出す
+        if state().edit_target != 0 {
             let brush = CreateSolidBrush(swap_rb(state().hint_color));
-            if state().kb_show {
+            if state().edit_target == 1 {
                 FrameRect(mem_dc, &kr, brush);
-            }
-            if state().hint_show {
+            } else {
                 let hb = hint_box();
                 FrameRect(mem_dc, &hb, brush);
             }
             DeleteObject(brush);
             // 案内は薄い文字だと背景に埋もれるので、不透明な帯+白太字で出す
-            let gtext = "レイアウト編集中: ボタンと説明文をドラッグで移動、何もない所をタップで完了";
+            let gtext = if state().edit_target == 1 {
+                "キーボードボタンを移動中: スワイプで移動、タップで決定"
+            } else {
+                "説明文を移動中: スワイプで移動、タップで決定"
+            };
             let fh = (hint_font_height() as f32 * 1.4).round() as i32;
             let bw = measure_hint_text(gtext, fh, 600) + fh * 2;
             let bh = fh * 2;
@@ -2049,7 +2043,8 @@ const IDC_TASKBAR_SETTINGS: usize = 2007;
 const IDC_CALIB_SAVE: usize = 3001;
 const IDC_CLOSE_BTN: usize = 2009;
 const IDC_SHORTCUT_CHK: usize = 2011;
-const IDC_LAYOUT_EDIT: usize = 2012;
+const IDC_MOVE_KB: usize = 2012;
+const IDC_MOVE_HINT: usize = 2018;
 const IDC_KB_SHOW: usize = 2013;
 const IDC_HINT_SHOW: usize = 2014;
 const IDC_HINT_TEXT: usize = 2015;
@@ -2184,9 +2179,10 @@ fn open_settings(main: Hwnd) {
         let chk_hint_show = make_control(hwnd, "BUTTON", "説明文を表示する", BS_AUTOCHECKBOX, sc(256), sc(260), sc(244), sc(24), IDC_HINT_SHOW);
         make_control(hwnd, "STATIC", "文言", 0, sc(16), sc(296), sc(44), sc(22), 0);
         let edit_text = make_control(hwnd, "EDIT", "", 0x0080_0000 | 0x0000_0080, sc(64), sc(292), sc(436), sc(26), IDC_HINT_TEXT);
-        make_control(hwnd, "BUTTON", "文字の色", 0, sc(16), sc(328), sc(120), sc(28), IDC_COLOR_BTN);
-        let swatch = make_control(hwnd, "STATIC", "", 0, sc(144), sc(328), sc(40), sc(28), IDC_COLOR_SWATCH);
-        make_control(hwnd, "BUTTON", "レイアウトを編集", 0, sc(300), sc(328), sc(200), sc(28), IDC_LAYOUT_EDIT);
+        make_control(hwnd, "BUTTON", "文字の色", 0, sc(16), sc(328), sc(110), sc(28), IDC_COLOR_BTN);
+        let swatch = make_control(hwnd, "STATIC", "", 0, sc(134), sc(328), sc(36), sc(28), IDC_COLOR_SWATCH);
+        make_control(hwnd, "BUTTON", "ボタンを移動", 0, sc(196), sc(328), sc(148), sc(28), IDC_MOVE_KB);
+        make_control(hwnd, "BUTTON", "説明文を移動", 0, sc(352), sc(328), sc(148), sc(28), IDC_MOVE_HINT);
         make_control(hwnd, "BUTTON", "保存", 0, sc(332), sc(368), sc(80), sc(32), IDC_SAVE);
         make_control(hwnd, "BUTTON", "閉じる", 0, sc(420), sc(368), sc(80), sc(32), IDC_CLOSE_BTN);
         let st = state();
@@ -2319,11 +2315,18 @@ unsafe extern "system" fn settings_wndproc(hwnd: Hwnd, msg: u32, w: usize, l: is
                 }
                 return 0;
             }
-            if id == IDC_LAYOUT_EDIT {
-                // 編集中の項目を反映してから、パッド上でレイアウト編集へ
+            if id == IDC_MOVE_KB || id == IDC_MOVE_HINT {
+                // 編集中の項目を反映してから、対象の移動モードへ。
+                // 非表示の要素は移動と同時に表示をオンにする
                 settings_save(hwnd);
                 let main = unsafe { SETTINGS_MAIN };
-                state().edit_layout = true;
+                if id == IDC_MOVE_KB {
+                    state().kb_show = true;
+                    state().edit_target = 1;
+                } else {
+                    state().hint_show = true;
+                    state().edit_target = 2;
+                }
                 unsafe { DestroyWindow(hwnd) };
                 if main != 0 {
                     if state().mode != Mode::Pad {
@@ -2954,11 +2957,10 @@ fn main() {
             kb_fy: 0.93,
             hint_fx: -1.0,
             hint_fy: 1.0,
-            edit_layout: false,
-            edit_drag: 0,
-            edit_id: 0,
-            edit_grab_dx: 0.0,
-            edit_grab_dy: 0.0,
+            edit_target: 0,
+            move_last_x: 0.0,
+            move_last_y: 0.0,
+            move_acc: 0.0,
             edit_last_render: 0,
             deadzone: false,
 
