@@ -454,6 +454,7 @@ fn load_settings() {
     st.tap_max_move = s.tap_max_move_px;
     st.autostart = s.autostart;
     st.start_pad = s.start_pad;
+    st.shortcut = s.shortcut;
 }
 
 fn save_settings() {
@@ -465,6 +466,7 @@ fn save_settings() {
         tap_max_move_px: st.tap_max_move,
         autostart: st.autostart,
         start_pad: st.start_pad,
+        shortcut: st.shortcut,
     };
     let _ = std::fs::write(settings_path(), touch_cursor::logic::settings_to_string(&s));
 }
@@ -583,6 +585,10 @@ fn create_desktop_shortcut() -> bool {
     create_desktop_shortcut_for(&exe_path_string())
 }
 
+fn shortcut_path() -> std::path::PathBuf {
+    desktop_dir().join("TouchCursor.lnk")
+}
+
 /// 起動役: 配置先以外から起動されたら、自分を配置先
 /// (%LocalAppData%\TouchCursor) へ置いて配置先から起動し直す。
 /// true を返したら、このプロセスは役目を終えて終了する
@@ -628,8 +634,11 @@ fn bootstrap() -> bool {
             let _ = std::fs::rename(&old, &target); // 失敗したら元に戻す
         }
     }
-    // デスクトップショートカット (無ければ作る)
-    if !desktop_dir().join("TouchCursor.lnk").exists() {
+    // デスクトップショートカット (設定がオフなら作らない)
+    let want_shortcut = std::fs::read_to_string(dir.join("TouchCursor.ini"))
+        .map(|t| touch_cursor::logic::parse_settings(&t).shortcut)
+        .unwrap_or(true);
+    if want_shortcut && !shortcut_path().exists() {
         create_desktop_shortcut_for(&target.to_string_lossy());
     }
     match std::process::Command::new(&target).spawn() {
@@ -790,6 +799,7 @@ struct State {
     tap_max_move: f32, // ドラッグ開始とみなす移動量 (px, 設定)
     autostart: touch_cursor::logic::Autostart, // 自動起動の登録先 (設定)
     start_pad: bool,   // アプリ起動時にパッドを有効にするか (設定)
+    shortcut: bool,    // デスクトップにショートカットを置くか (設定)
     deadzone: bool,    // 2回目タッチの微小移動を無視している間
 
     dragging: bool,    // 左ボタンを押下中 (D&D)
@@ -1758,12 +1768,10 @@ const IDC_SCOPE_USER: usize = 2002;
 const IDC_SCOPE_ADMIN: usize = 2003;
 const IDC_STARTPAD: usize = 2004;
 const IDC_SAVE: usize = 2005;
-const IDC_SHORTCUT: usize = 2006;
 const IDC_TASKBAR_SETTINGS: usize = 2007;
 const IDC_CALIB_SAVE: usize = 3001;
-const IDC_RESTART: usize = 2008;
 const IDC_CLOSE_BTN: usize = 2009;
-const IDC_RESTART_PRIV: usize = 2010;
+const IDC_SHORTCUT_CHK: usize = 2011;
 const WM_COMMAND: u32 = 0x0111;
 const WM_SETFONT: u32 = 0x0030;
 const BM_GETCHECK: u32 = 0x00F0;
@@ -1777,6 +1785,7 @@ const BS_AUTORADIOBUTTON: u32 = 0x0000_0009;
 static mut SETTINGS_HWND: Hwnd = 0;
 
 struct SettingsUi {
+    chk_shortcut: Hwnd,
     chk_autostart: Hwnd,
     radio_user: Hwnd,
     radio_admin: Hwnd,
@@ -1871,23 +1880,17 @@ fn open_settings(_main: Hwnd) {
         }
         SETTINGS_HWND = hwnd;
         UI_FONT = CreateFontW(-sc(12), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 0, 0, wide("Yu Gothic UI").as_ptr());
-        let chk_autostart = make_control(hwnd, "BUTTON", "Windows の起動時に自動で立ち上げる", BS_AUTOCHECKBOX, sc(16), sc(14), sc(460), sc(24), IDC_AUTOSTART);
-        let radio_user = make_control(hwnd, "BUTTON", "ユーザー権限で起動する", BS_AUTORADIOBUTTON | WS_GROUP, sc(36), sc(44), sc(440), sc(24), IDC_SCOPE_USER);
-        let radio_admin = make_control(hwnd, "BUTTON", "管理者権限で起動する", BS_AUTORADIOBUTTON, sc(36), sc(72), sc(440), sc(24), IDC_SCOPE_ADMIN);
-        make_control(hwnd, "STATIC", "管理者権限はタスクスケジューラへの登録です（登録・解除のときに UAC が出ます）", 0, sc(36), sc(100), sc(460), sc(18), 0);
-        let chk_startpad = make_control(hwnd, "BUTTON", "アプリ起動時にパッドを有効にする", BS_AUTOCHECKBOX, sc(16), sc(136), sc(460), sc(24), IDC_STARTPAD);
-        make_control(hwnd, "BUTTON", "デスクトップにショートカットを作成", 0, sc(16), sc(168), sc(300), sc(30), IDC_SHORTCUT);
-        make_control(hwnd, "BUTTON", "Windows のタスクバー設定を開く", 0, sc(16), sc(206), sc(300), sc(30), IDC_TASKBAR_SETTINGS);
-        make_control(hwnd, "BUTTON", "再起動", 0, sc(16), sc(238), sc(104), sc(32), IDC_RESTART);
-        let priv_label = if is_elevated() {
-            "ユーザーとして再起動"
-        } else {
-            "管理者として再起動"
-        };
-        make_control(hwnd, "BUTTON", priv_label, 0, sc(128), sc(238), sc(196), sc(32), IDC_RESTART_PRIV);
+        let chk_shortcut = make_control(hwnd, "BUTTON", "デスクトップにショートカットを作成する", BS_AUTOCHECKBOX, sc(16), sc(14), sc(460), sc(24), IDC_SHORTCUT_CHK);
+        let chk_autostart = make_control(hwnd, "BUTTON", "Windows の起動時に自動で立ち上げる", BS_AUTOCHECKBOX, sc(16), sc(46), sc(460), sc(24), IDC_AUTOSTART);
+        let radio_user = make_control(hwnd, "BUTTON", "ユーザー権限で起動する", BS_AUTORADIOBUTTON | WS_GROUP, sc(36), sc(76), sc(440), sc(24), IDC_SCOPE_USER);
+        let radio_admin = make_control(hwnd, "BUTTON", "管理者権限で起動する", BS_AUTORADIOBUTTON, sc(36), sc(104), sc(440), sc(24), IDC_SCOPE_ADMIN);
+        make_control(hwnd, "STATIC", "管理者権限はタスクスケジューラへの登録です（登録・解除のときに UAC が出ます）", 0, sc(36), sc(132), sc(460), sc(18), 0);
+        let chk_startpad = make_control(hwnd, "BUTTON", "アプリ起動時にパッドを有効にする", BS_AUTOCHECKBOX, sc(16), sc(168), sc(460), sc(24), IDC_STARTPAD);
+        make_control(hwnd, "BUTTON", "Windows のタスクバー設定を開く", 0, sc(16), sc(200), sc(300), sc(30), IDC_TASKBAR_SETTINGS);
         make_control(hwnd, "BUTTON", "保存", 0, sc(332), sc(238), sc(80), sc(32), IDC_SAVE);
         make_control(hwnd, "BUTTON", "閉じる", 0, sc(420), sc(238), sc(80), sc(32), IDC_CLOSE_BTN);
         let st = state();
+        set_check(chk_shortcut, shortcut_path().exists());
         set_check(chk_autostart, st.autostart != Autostart::Off);
         set_check(radio_user, st.autostart != Autostart::Admin);
         set_check(radio_admin, st.autostart == Autostart::Admin);
@@ -1896,6 +1899,7 @@ fn open_settings(_main: Hwnd) {
         EnableWindow(radio_user, radios_on as i32);
         EnableWindow(radio_admin, radios_on as i32);
         SETTINGS_UI = Some(SettingsUi {
+            chk_shortcut,
             chk_autostart,
             radio_user,
             radio_admin,
@@ -1904,46 +1908,6 @@ fn open_settings(_main: Hwnd) {
         });
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
-    }
-}
-
-/// 権限を切り替えて起動し直す。管理者→ユーザーはエクスプローラ経由
-/// (シェルが通常権限で起動してくれる)、ユーザー→管理者は runas (UAC)。
-/// 起動できたら現プロセスは終了する。失敗 (UAC キャンセル等) なら何もしない
-fn restart_other_privilege() {
-    let exe = exe_path_string();
-    let launched = if is_elevated() {
-        std::process::Command::new("explorer.exe").arg(&exe).spawn().is_ok()
-    } else {
-        let file = wide(&exe);
-        let verb = wide("runas");
-        let mut sei = ShellExecuteInfoW {
-            cb_size: std::mem::size_of::<ShellExecuteInfoW>() as u32,
-            f_mask: 0,
-            hwnd: 0,
-            lp_verb: verb.as_ptr(),
-            lp_file: file.as_ptr(),
-            lp_parameters: std::ptr::null(),
-            lp_directory: std::ptr::null(),
-            n_show: 1, // SW_SHOWNORMAL
-            h_inst_app: 0,
-            lp_id_list: std::ptr::null_mut(),
-            lp_class: std::ptr::null(),
-            hkey_class: 0,
-            dw_hot_key: 0,
-            h_icon: 0,
-            h_process: 0,
-        };
-        unsafe { ShellExecuteExW(&mut sei) != 0 }
-    };
-    if launched {
-        unsafe {
-            if MUTEX_HANDLE != 0 {
-                CloseHandle(MUTEX_HANDLE);
-                MUTEX_HANDLE = 0;
-            }
-            PostQuitMessage(0);
-        }
     }
 }
 
@@ -1958,6 +1922,7 @@ fn settings_save(hwnd: Hwnd) {
         Autostart::User
     };
     let start_pad = get_check(ui.chk_startpad);
+    let want_shortcut = get_check(ui.chk_shortcut);
     let st = state();
     if !apply_autostart(st.autostart, target) {
         let text = wide("自動起動の登録に失敗しました。UAC がキャンセルされた可能性があります。");
@@ -1967,9 +1932,17 @@ fn settings_save(hwnd: Hwnd) {
         }
         return;
     }
+    // ショートカットはチェックに合わせて作る/消す
+    let lnk = shortcut_path();
+    if want_shortcut && !lnk.exists() {
+        create_desktop_shortcut();
+    } else if !want_shortcut && lnk.exists() {
+        let _ = std::fs::remove_file(&lnk);
+    }
     let st = state();
     st.autostart = target;
     st.start_pad = start_pad;
+    st.shortcut = want_shortcut;
     save_settings();
     // 「保存」は適用だけ (閉じるのは「閉じる」ボタンと ×)
 }
@@ -1982,42 +1955,11 @@ unsafe extern "system" fn settings_wndproc(hwnd: Hwnd, msg: u32, w: usize, l: is
                 unsafe { DestroyWindow(hwnd) };
                 return 0;
             }
-            if id == IDC_RESTART_PRIV {
-                restart_other_privilege();
-                return 0;
-            }
-            if id == IDC_RESTART {
-                // 自分を起動し直して終了する (設定の反映確認用)。
-                // アップデート時の引き継ぎと同じ手順
-                let exe = exe_path_string();
-                unsafe {
-                    if MUTEX_HANDLE != 0 {
-                        CloseHandle(MUTEX_HANDLE);
-                        MUTEX_HANDLE = 0;
-                    }
-                }
-                let _ = std::process::Command::new(exe).spawn();
-                unsafe { PostQuitMessage(0) };
-                return 0;
-            }
             if id == IDC_TASKBAR_SETTINGS {
                 // Windows 設定の「個人用設定 → タスク バー」を直接開く
                 let uri = wide("ms-settings:taskbar");
                 let op = wide("open");
                 ShellExecuteW(hwnd, op.as_ptr(), uri.as_ptr(), std::ptr::null(), std::ptr::null(), 5);
-                return 0;
-            }
-            if id == IDC_SHORTCUT {
-                let ok = create_desktop_shortcut();
-                msgbox(
-                    hwnd,
-                    if ok {
-                        "デスクトップにショートカットを作成しました"
-                    } else {
-                        "ショートカットの作成に失敗しました"
-                    },
-                    MB_OK,
-                );
                 return 0;
             }
             if id == IDC_SAVE {
@@ -2621,6 +2563,7 @@ fn main() {
             tap_max_move: touch_cursor::logic::Settings::default().tap_max_move_px,
             autostart: touch_cursor::logic::Autostart::Off,
             start_pad: false,
+            shortcut: true,
             deadzone: false,
 
             dragging: false,

@@ -30,6 +30,8 @@ pub struct Settings {
     pub autostart: Autostart,
     /// アプリ起動時にパッドを有効にするか
     pub start_pad: bool,
+    /// デスクトップにショートカットを置くか
+    pub shortcut: bool,
 }
 
 impl Default for Settings {
@@ -41,6 +43,7 @@ impl Default for Settings {
             tap_max_move_px: 30.0,
             autostart: Autostart::Off,
             start_pad: false,
+            shortcut: true,
         }
     }
 }
@@ -93,6 +96,9 @@ pub fn parse_settings(text: &str) -> Settings {
             "start_pad" => {
                 s.start_pad = val == "1";
             }
+            "shortcut" => {
+                s.shortcut = val == "1";
+            }
             _ => {}
         }
     }
@@ -108,13 +114,14 @@ pub fn settings_to_string(s: &Settings) -> String {
         Autostart::Admin => "admin",
     };
     format!(
-        "arb_window_ms={}\nlongpress_ms={}\ngain={:.2}\ntap_max_move_px={:.0}\nautostart={}\nstart_pad={}\n",
+        "arb_window_ms={}\nlongpress_ms={}\ngain={:.2}\ntap_max_move_px={:.0}\nautostart={}\nstart_pad={}\nshortcut={}\n",
         s.arb_window_ms,
         s.longpress_ms,
         s.gain,
         s.tap_max_move_px,
         autostart,
-        if s.start_pad { 1 } else { 0 }
+        if s.start_pad { 1 } else { 0 },
+        if s.shortcut { 1 } else { 0 }
     )
 }
 
@@ -211,6 +218,7 @@ mod tests {
             tap_max_move_px: 37.0,
             autostart: Autostart::Admin,
             start_pad: true,
+            shortcut: false,
         };
         assert_eq!(parse_settings(&settings_to_string(&s)), s);
     }
