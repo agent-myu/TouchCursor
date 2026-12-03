@@ -77,6 +77,7 @@ const TPM_BOTTOMALIGN: u32 = 0x0020;
 const MENU_QUIT: usize = 1002;
 const MENU_UPDATE: usize = 1003;
 const MENU_CALIB: usize = 1004;
+const MENU_SETTINGS: usize = 1005;
 
 const MB_OK: u32 = 0x0000_0000;
 const MB_OKCANCEL: u32 = 0x0000_0001;
@@ -306,6 +307,51 @@ extern "system" {
     fn CloseHandle(handle: isize) -> i32;
     fn GetLastError() -> u32;
     fn GetModuleFileNameW(module: isize, buf: *mut u16, size: u32) -> u32;
+    fn WaitForSingleObject(handle: isize, ms: u32) -> u32;
+    fn GetExitCodeProcess(handle: isize, code: *mut u32) -> i32;
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn SendMessageW(hwnd: Hwnd, msg: u32, w: usize, l: isize) -> Lresult;
+    fn EnableWindow(hwnd: Hwnd, enable: i32) -> i32;
+}
+
+#[link(name = "gdi32")]
+extern "system" {
+    fn GetStockObject(obj: i32) -> isize;
+}
+
+#[link(name = "advapi32")]
+extern "system" {
+    fn RegOpenKeyExW(key: isize, sub: *const u16, opts: u32, sam: u32, result: *mut isize) -> i32;
+    fn RegSetValueExW(key: isize, name: *const u16, res: u32, typ: u32, data: *const u8, cb: u32) -> i32;
+    fn RegDeleteValueW(key: isize, name: *const u16) -> i32;
+    fn RegCloseKey(key: isize) -> i32;
+}
+
+#[repr(C)]
+struct ShellExecuteInfoW {
+    cb_size: u32,
+    f_mask: u32,
+    hwnd: Hwnd,
+    lp_verb: *const u16,
+    lp_file: *const u16,
+    lp_parameters: *const u16,
+    lp_directory: *const u16,
+    n_show: i32,
+    h_inst_app: isize,
+    lp_id_list: *mut c_void,
+    lp_class: *const u16,
+    hkey_class: isize,
+    dw_hot_key: u32,
+    h_icon: isize,
+    h_process: isize,
+}
+
+#[link(name = "shell32")]
+extern "system" {
+    fn ShellExecuteExW(info: *mut ShellExecuteInfoW) -> i32;
 }
 
 const ERROR_ALREADY_EXISTS: u32 = 183;
@@ -372,12 +418,15 @@ fn wide(s: &str) -> Vec<u16> {
 // 既定値と物差しは touch_cursor::logic が正 (単体テストの対象)
 
 // ---------- 設定ファイル (exe と同じフォルダの <exe名>.ini) ----------
-fn settings_path() -> std::path::PathBuf {
+fn exe_path_string() -> String {
     let mut buf = vec![0u16; 1024];
     let n = unsafe { GetModuleFileNameW(0, buf.as_mut_ptr(), buf.len() as u32) } as usize;
     buf.truncate(n);
-    let exe = String::from_utf16_lossy(&buf);
-    let mut p = std::path::PathBuf::from(exe);
+    String::from_utf16_lossy(&buf)
+}
+
+fn settings_path() -> std::path::PathBuf {
+    let mut p = std::path::PathBuf::from(exe_path_string());
     p.set_extension("ini");
     p
 }
@@ -392,6 +441,8 @@ fn load_settings() {
     st.longpress_ms = s.longpress_ms;
     st.gain = s.gain;
     st.tap_max_move = s.tap_max_move_px;
+    st.autostart = s.autostart;
+    st.start_pad = s.start_pad;
 }
 
 fn save_settings() {
@@ -401,8 +452,129 @@ fn save_settings() {
         longpress_ms: st.longpress_ms,
         gain: st.gain,
         tap_max_move_px: st.tap_max_move,
+        autostart: st.autostart,
+        start_pad: st.start_pad,
     };
     let _ = std::fs::write(settings_path(), touch_cursor::logic::settings_to_string(&s));
+}
+
+// ---------- 自動起動 ----------
+// ユーザー権限: HKCU の Run キー (昇格なし)
+// 管理者権限: タスクスケジューラ (Run キーからは昇格起動できないため)。
+//   登録・解除は UAC で自分自身を昇格実行して行う (--autostart-admin)
+const RUN_KEY_PATH: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const AUTOSTART_NAME: &str = "touch-cursor";
+const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as i32 as isize;
+const KEY_SET_VALUE: u32 = 0x0002;
+const REG_SZ: u32 = 1;
+
+fn set_user_run(on: bool) -> bool {
+    let sub = wide(RUN_KEY_PATH);
+    let name = wide(AUTOSTART_NAME);
+    unsafe {
+        let mut hkey: isize = 0;
+        if RegOpenKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0, KEY_SET_VALUE, &mut hkey) != 0 {
+            return false;
+        }
+        let ok = if on {
+            let data = wide(&format!("\"{}\"", exe_path_string()));
+            RegSetValueExW(
+                hkey,
+                name.as_ptr(),
+                0,
+                REG_SZ,
+                data.as_ptr() as *const u8,
+                (data.len() * 2) as u32,
+            ) == 0
+        } else {
+            RegDeleteValueW(hkey, name.as_ptr());
+            true // 無いものを消すのも成功扱い
+        };
+        RegCloseKey(hkey);
+        ok
+    }
+}
+
+/// schtasks を実行する (昇格済みヘルパーの中身と、通常時の両方から使う)
+fn run_schtasks(on: bool, exe: &str) -> i32 {
+    let mut cmd = std::process::Command::new("schtasks");
+    if on {
+        let tr = format!("\"{}\"", exe);
+        cmd.args(["/Create", "/SC", "ONLOGON", "/TN", AUTOSTART_NAME, "/TR", &tr, "/RL", "HIGHEST", "/F"]);
+    } else {
+        cmd.args(["/Delete", "/TN", AUTOSTART_NAME, "/F"]);
+    }
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    match cmd.status() {
+        Ok(s) => s.code().unwrap_or(1),
+        Err(_) => 1,
+    }
+}
+
+/// 自分自身を UAC 昇格で起動し、タスクスケジューラ登録/解除をやらせて待つ
+fn elevate_autostart(on: bool) -> bool {
+    let exe = exe_path_string();
+    let file = wide(&exe);
+    let verb = wide("runas");
+    let params = wide(&format!(
+        "--autostart-admin {} \"{}\"",
+        if on { "on" } else { "off" },
+        exe
+    ));
+    let mut sei = ShellExecuteInfoW {
+        cb_size: std::mem::size_of::<ShellExecuteInfoW>() as u32,
+        f_mask: 0x0000_0040, // SEE_MASK_NOCLOSEPROCESS
+        hwnd: 0,
+        lp_verb: verb.as_ptr(),
+        lp_file: file.as_ptr(),
+        lp_parameters: params.as_ptr(),
+        lp_directory: std::ptr::null(),
+        n_show: 0, // SW_HIDE
+        h_inst_app: 0,
+        lp_id_list: std::ptr::null_mut(),
+        lp_class: std::ptr::null(),
+        hkey_class: 0,
+        dw_hot_key: 0,
+        h_icon: 0,
+        h_process: 0,
+    };
+    unsafe {
+        if ShellExecuteExW(&mut sei) == 0 || sei.h_process == 0 {
+            return false; // UAC でキャンセルされた等
+        }
+        WaitForSingleObject(sei.h_process, 0xFFFF_FFFF);
+        let mut code: u32 = 1;
+        GetExitCodeProcess(sei.h_process, &mut code);
+        CloseHandle(sei.h_process);
+        code == 0
+    }
+}
+
+/// 自動起動の登録状態を old から new へ移す。失敗したら false
+fn apply_autostart(old: touch_cursor::logic::Autostart, new: touch_cursor::logic::Autostart) -> bool {
+    use touch_cursor::logic::Autostart;
+    if old == new {
+        if new == Autostart::User {
+            set_user_run(true); // 登録パスを現在の exe 位置へ直す
+        }
+        return true;
+    }
+    match old {
+        Autostart::User => {
+            set_user_run(false);
+        }
+        Autostart::Admin => {
+            if !elevate_autostart(false) {
+                return false;
+            }
+        }
+        Autostart::Off => {}
+    }
+    match new {
+        Autostart::User => set_user_run(true),
+        Autostart::Admin => elevate_autostart(true),
+        Autostart::Off => true,
+    }
 }
 const WHEEL_STEP_PX: f32 = 28.0;
 const SMOKE_ALPHA: u32 = 18; // 背景のα (ピクセル単位αでほぼ透明に)
@@ -439,6 +611,8 @@ struct State {
     longpress_ms: u64, // 長押し = 右クリックの時間 (ms, 設定)
     gain: f32,         // カーソル移動の倍率 (設定)
     tap_max_move: f32, // ドラッグ開始とみなす移動量 (px, 設定)
+    autostart: touch_cursor::logic::Autostart, // 自動起動の登録先 (設定)
+    start_pad: bool,   // アプリ起動時にパッドを有効にするか (設定)
     deadzone: bool,    // 2回目タッチの微小移動を無視している間
 
     dragging: bool,    // 左ボタンを押下中 (D&D)
@@ -697,6 +871,7 @@ fn tray_menu(hwnd: Hwnd) {
         AppendMenuW(menu, 0x0003, 0, ver_label.as_ptr()); // MF_DISABLED | MF_GRAYED
         AppendMenuW(menu, 0x0800, 0, std::ptr::null()); // セパレータ
         AppendMenuW(menu, 0, MENU_CALIB, wide("キャリブレーション").as_ptr());
+        AppendMenuW(menu, 0, MENU_SETTINGS, wide("設定").as_ptr());
         AppendMenuW(menu, 0, MENU_UPDATE, wide("アップデートを確認").as_ptr());
         AppendMenuW(menu, 0, MENU_QUIT, wide("終了").as_ptr());
         let mut pt = Point::default();
@@ -716,6 +891,7 @@ fn tray_menu(hwnd: Hwnd) {
         DestroyMenu(menu);
         match cmd as usize {
             MENU_CALIB => open_calibration(hwnd),
+            MENU_SETTINGS => open_settings(hwnd),
             MENU_UPDATE => check_update(hwnd),
             MENU_QUIT => {
                 DestroyWindow(hwnd);
@@ -1322,6 +1498,198 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w: usize, l: isize) -> 
     }
 }
 
+// ---------- 設定ウィンドウ ----------
+// 起動まわりの設定だけを扱う小さなウィンドウ (通常のコントロールで作る。
+// パッドは止めない: パッド経由のクリックでそのまま操作できる)
+const IDC_AUTOSTART: usize = 2001;
+const IDC_SCOPE_USER: usize = 2002;
+const IDC_SCOPE_ADMIN: usize = 2003;
+const IDC_STARTPAD: usize = 2004;
+const IDC_SAVE: usize = 2005;
+const WM_COMMAND: u32 = 0x0111;
+const WM_SETFONT: u32 = 0x0030;
+const BM_GETCHECK: u32 = 0x00F0;
+const BM_SETCHECK: u32 = 0x00F1;
+const WS_CHILD: u32 = 0x4000_0000;
+const WS_VISIBLE: u32 = 0x1000_0000;
+const WS_GROUP: u32 = 0x0002_0000;
+const BS_AUTOCHECKBOX: u32 = 0x0000_0003;
+const BS_AUTORADIOBUTTON: u32 = 0x0000_0009;
+
+static mut SETTINGS_HWND: Hwnd = 0;
+
+struct SettingsUi {
+    chk_autostart: Hwnd,
+    radio_user: Hwnd,
+    radio_admin: Hwnd,
+    chk_startpad: Hwnd,
+}
+static mut SETTINGS_UI: Option<SettingsUi> = None;
+
+fn make_control(parent: Hwnd, class: &str, text: &str, style: u32, x: i32, y: i32, w: i32, h: i32, id: usize) -> Hwnd {
+    let class_w = wide(class);
+    let text_w = wide(text);
+    unsafe {
+        let c = CreateWindowExW(
+            0,
+            class_w.as_ptr(),
+            text_w.as_ptr(),
+            WS_CHILD | WS_VISIBLE | style,
+            x,
+            y,
+            w,
+            h,
+            parent,
+            id as isize,
+            GetModuleHandleW(std::ptr::null()),
+            std::ptr::null_mut(),
+        );
+        SendMessageW(c, WM_SETFONT, GetStockObject(17) as usize, 1); // DEFAULT_GUI_FONT
+        c
+    }
+}
+
+fn set_check(hwnd: Hwnd, on: bool) {
+    unsafe {
+        SendMessageW(hwnd, BM_SETCHECK, if on { 1 } else { 0 }, 0);
+    }
+}
+
+fn get_check(hwnd: Hwnd) -> bool {
+    unsafe { SendMessageW(hwnd, BM_GETCHECK, 0, 0) == 1 }
+}
+
+fn open_settings(_main: Hwnd) {
+    use touch_cursor::logic::Autostart;
+    unsafe {
+        if SETTINGS_HWND != 0 {
+            SetForegroundWindow(SETTINGS_HWND);
+            return;
+        }
+        let hinst = GetModuleHandleW(std::ptr::null());
+        let class_name = wide("TouchCursorSettings");
+        let wc = WndClassW {
+            style: 0,
+            lpfn_wnd_proc: Some(settings_wndproc),
+            cb_cls_extra: 0,
+            cb_wnd_extra: 0,
+            h_instance: hinst,
+            h_icon: 0,
+            h_cursor: LoadCursorW(0, IDC_ARROW),
+            hbr_background: 0,
+            lpsz_menu_name: std::ptr::null(),
+            lpsz_class_name: class_name.as_ptr(),
+        };
+        RegisterClassW(&wc);
+        let (sw, sh) = (GetSystemMetrics(0), GetSystemMetrics(1));
+        let (w, h) = (520, 280);
+        let title = wide("touch-cursor 設定");
+        let hwnd = CreateWindowExW(
+            0,
+            class_name.as_ptr(),
+            title.as_ptr(),
+            WS_CAPTION | WS_SYSMENU,
+            (sw - w) / 2,
+            (sh - h) / 2,
+            w,
+            h,
+            0,
+            0,
+            hinst,
+            std::ptr::null_mut(),
+        );
+        if hwnd == 0 {
+            return;
+        }
+        SETTINGS_HWND = hwnd;
+        let chk_autostart = make_control(hwnd, "BUTTON", "Windows の起動時に自動で立ち上げる", BS_AUTOCHECKBOX, 16, 14, 460, 24, IDC_AUTOSTART);
+        let radio_user = make_control(hwnd, "BUTTON", "ユーザー権限で起動する", BS_AUTORADIOBUTTON | WS_GROUP, 36, 44, 440, 24, IDC_SCOPE_USER);
+        let radio_admin = make_control(hwnd, "BUTTON", "管理者権限で起動する", BS_AUTORADIOBUTTON, 36, 72, 440, 24, IDC_SCOPE_ADMIN);
+        make_control(hwnd, "STATIC", "管理者権限はタスクスケジューラへの登録です（登録・解除のときに UAC が出ます）", 0, 36, 100, 460, 18, 0);
+        let chk_startpad = make_control(hwnd, "BUTTON", "アプリ起動時にパッドを有効にする", BS_AUTOCHECKBOX, 16, 136, 460, 24, IDC_STARTPAD);
+        make_control(hwnd, "BUTTON", "保存して閉じる", 0, 372, 196, 128, 32, IDC_SAVE);
+        let st = state();
+        set_check(chk_autostart, st.autostart != Autostart::Off);
+        set_check(radio_user, st.autostart != Autostart::Admin);
+        set_check(radio_admin, st.autostart == Autostart::Admin);
+        set_check(chk_startpad, st.start_pad);
+        let radios_on = st.autostart != Autostart::Off;
+        EnableWindow(radio_user, radios_on as i32);
+        EnableWindow(radio_admin, radios_on as i32);
+        SETTINGS_UI = Some(SettingsUi {
+            chk_autostart,
+            radio_user,
+            radio_admin,
+            chk_startpad,
+        });
+        ShowWindow(hwnd, SW_SHOW);
+        SetForegroundWindow(hwnd);
+    }
+}
+
+fn settings_save(hwnd: Hwnd) {
+    use touch_cursor::logic::Autostart;
+    let ui = unsafe { SETTINGS_UI.as_ref() }.unwrap();
+    let target = if !get_check(ui.chk_autostart) {
+        Autostart::Off
+    } else if get_check(ui.radio_admin) {
+        Autostart::Admin
+    } else {
+        Autostart::User
+    };
+    let start_pad = get_check(ui.chk_startpad);
+    let st = state();
+    if !apply_autostart(st.autostart, target) {
+        let text = wide("自動起動の登録に失敗しました。UAC がキャンセルされた可能性があります。");
+        let cap = wide("touch-cursor 設定");
+        unsafe {
+            MessageBoxW(hwnd, text.as_ptr(), cap.as_ptr(), 0x0000_0010); // MB_ICONERROR
+        }
+        return;
+    }
+    let st = state();
+    st.autostart = target;
+    st.start_pad = start_pad;
+    save_settings();
+    unsafe {
+        DestroyWindow(hwnd);
+    }
+}
+
+unsafe extern "system" fn settings_wndproc(hwnd: Hwnd, msg: u32, w: usize, l: isize) -> Lresult {
+    match msg {
+        WM_COMMAND => {
+            let id = w & 0xFFFF;
+            if id == IDC_SAVE {
+                settings_save(hwnd);
+            } else if id == IDC_AUTOSTART {
+                if let Some(ui) = unsafe { SETTINGS_UI.as_ref() } {
+                    let on = get_check(ui.chk_autostart);
+                    unsafe {
+                        EnableWindow(ui.radio_user, on as i32);
+                        EnableWindow(ui.radio_admin, on as i32);
+                    }
+                }
+            }
+            0
+        }
+        WM_CLOSE => {
+            unsafe {
+                DestroyWindow(hwnd);
+            }
+            0
+        }
+        WM_DESTROY => {
+            unsafe {
+                SETTINGS_HWND = 0;
+                SETTINGS_UI = None;
+            }
+            0
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, w, l) },
+    }
+}
+
 // ---------- キャリブレーション ----------
 // 実際にタップ/ダブルタップ/長押し/ドラッグをやってもらい、指の実測で
 // 仲裁ウィンドウ・長押し時間・ドラッグ開始量を決める。結果は touch-cursor.ini。
@@ -1335,6 +1703,7 @@ const DT_WORDBREAK: u32 = 0x0010;
 
 struct Calib {
     main_hwnd: Hwnd,
+    resume_pad: bool, // 開く前にパッドが出ていたか (閉じたら戻す)
     step: u32, // 0 intro, 1 tap, 2 double-tap, 3 hold, 4 drag, 5 result
     count: usize,
     tracking: bool,
@@ -1378,9 +1747,11 @@ fn open_calibration(main: Hwnd) {
             SetForegroundWindow(CALIB_HWND);
             return;
         }
+        let resume_pad = state().mode == Mode::Pad;
         set_mode(main, Mode::Hidden);
         CALIB = Some(Calib {
             main_hwnd: main,
+            resume_pad,
             step: 0,
             count: 0,
             tracking: false,
@@ -1445,8 +1816,11 @@ fn open_calibration(main: Hwnd) {
             std::ptr::null_mut(),
         );
         if hwnd == 0 {
+            let resume = CALIB.as_ref().map(|c| c.resume_pad).unwrap_or(false);
             CALIB = None;
-            set_mode(main, Mode::Pad);
+            if resume {
+                set_mode(main, Mode::Pad);
+            }
             return;
         }
         CALIB_HWND = hwnd;
@@ -1753,12 +2127,17 @@ unsafe extern "system" fn calib_wndproc(hwnd: Hwnd, msg: u32, w: usize, l: isize
             0
         }
         WM_DESTROY => {
-            let main = unsafe { CALIB.as_ref().map(|c| c.main_hwnd).unwrap_or(0) };
+            let (main, resume) = unsafe {
+                CALIB
+                    .as_ref()
+                    .map(|c| (c.main_hwnd, c.resume_pad))
+                    .unwrap_or((0, false))
+            };
             unsafe {
                 CALIB_HWND = 0;
                 CALIB = None;
             }
-            if main != 0 {
+            if main != 0 && resume {
                 set_mode(main, Mode::Pad);
             }
             0
@@ -1768,6 +2147,15 @@ unsafe extern "system" fn calib_wndproc(hwnd: Hwnd, msg: u32, w: usize, l: isize
 }
 
 fn main() {
+    // 昇格ヘルパーモード: タスクスケジューラへの自動起動登録/解除だけを行い、
+    // 結果を終了コードで返す。UAC 昇格した自分自身がここを通る。
+    // (二重起動チェックより前に処理すること)
+    {
+        let argv: Vec<String> = std::env::args().collect();
+        if argv.len() >= 4 && argv[1] == "--autostart-admin" {
+            std::process::exit(run_schtasks(argv[2] == "on", &argv[3]));
+        }
+    }
     if !acquire_instance_lock() {
         return; // 既に起動している
     }
@@ -1835,6 +2223,8 @@ fn main() {
             longpress_ms: touch_cursor::logic::Settings::default().longpress_ms,
             gain: touch_cursor::logic::Settings::default().gain,
             tap_max_move: touch_cursor::logic::Settings::default().tap_max_move_px,
+            autostart: touch_cursor::logic::Autostart::Off,
+            start_pad: false,
             deadzone: false,
 
             dragging: false,
@@ -1864,8 +2254,15 @@ fn main() {
         RegisterHotKey(hwnd, HOTKEY_QUIT, MOD_CONTROL | MOD_ALT, VK_Q as u32);
         let mut d = tray_data(hwnd);
         Shell_NotifyIconW(NIM_ADD, &mut d);
-        // 起動したらすぐパッドモードで開始する
-        set_mode(hwnd, Mode::Pad);
+        // 起動時はトレイ常駐が既定。パッドは設定 (start_pad) がオンの
+        // ときだけ最初から出す
+        if state().start_pad {
+            set_mode(hwnd, Mode::Pad);
+        }
+        // ユーザー権限の自動起動は、登録パスを現在の exe 位置へ自己修復する
+        if state().autostart == touch_cursor::logic::Autostart::User {
+            set_user_run(true);
+        }
         // 初回起動 (touch-cursor.ini が無い) はキャリブレーションを
         // 自動で開く。「保存して閉じる」で ini ができれば次回は出ない
         if !settings_path().exists() {

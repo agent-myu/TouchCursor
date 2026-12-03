@@ -5,6 +5,16 @@
 /// タップとみなす接地時間の上限 (固定値。キャリブレーション対象外)
 pub const TAP_MAX_MS: u64 = 600;
 
+/// 自動起動の登録先 (なし / ユーザー権限 / 管理者権限)
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Autostart {
+    Off,
+    /// HKCU の Run キー (昇格なし)
+    User,
+    /// タスクスケジューラ (最上位の特権。Run キーでは昇格起動できないため)
+    Admin,
+}
+
 /// 設定一式。ini のキーと 1:1 に対応する。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settings {
@@ -16,6 +26,10 @@ pub struct Settings {
     pub gain: f32,
     /// デッドゾーン量 (タッチ中のブレを移動に使わない距離)
     pub tap_max_move_px: f32,
+    /// 自動起動の登録先
+    pub autostart: Autostart,
+    /// アプリ起動時にパッドを有効にするか
+    pub start_pad: bool,
 }
 
 impl Default for Settings {
@@ -25,6 +39,8 @@ impl Default for Settings {
             longpress_ms: 500,
             gain: 1.9,
             tap_max_move_px: 30.0,
+            autostart: Autostart::Off,
+            start_pad: false,
         }
     }
 }
@@ -67,6 +83,16 @@ pub fn parse_settings(text: &str) -> Settings {
                     s.tap_max_move_px = v;
                 }
             }
+            "autostart" => {
+                s.autostart = match val {
+                    "user" => Autostart::User,
+                    "admin" => Autostart::Admin,
+                    _ => Autostart::Off,
+                };
+            }
+            "start_pad" => {
+                s.start_pad = val == "1";
+            }
             _ => {}
         }
     }
@@ -76,9 +102,19 @@ pub fn parse_settings(text: &str) -> Settings {
 
 /// ini へ書き出す形式 (save_settings と同じ並び・書式)
 pub fn settings_to_string(s: &Settings) -> String {
+    let autostart = match s.autostart {
+        Autostart::Off => "off",
+        Autostart::User => "user",
+        Autostart::Admin => "admin",
+    };
     format!(
-        "arb_window_ms={}\nlongpress_ms={}\ngain={:.2}\ntap_max_move_px={:.0}\n",
-        s.arb_window_ms, s.longpress_ms, s.gain, s.tap_max_move_px
+        "arb_window_ms={}\nlongpress_ms={}\ngain={:.2}\ntap_max_move_px={:.0}\nautostart={}\nstart_pad={}\n",
+        s.arb_window_ms,
+        s.longpress_ms,
+        s.gain,
+        s.tap_max_move_px,
+        autostart,
+        if s.start_pad { 1 } else { 0 }
     )
 }
 
@@ -157,8 +193,22 @@ mod tests {
             longpress_ms: 480,
             gain: 2.25,
             tap_max_move_px: 37.0,
+            autostart: Autostart::Admin,
+            start_pad: true,
         };
         assert_eq!(parse_settings(&settings_to_string(&s)), s);
+    }
+
+    #[test]
+    fn parse_autostart_variants() {
+        assert_eq!(parse_settings("autostart=user\n").autostart, Autostart::User);
+        assert_eq!(parse_settings("autostart=admin\n").autostart, Autostart::Admin);
+        assert_eq!(parse_settings("autostart=off\n").autostart, Autostart::Off);
+        // 変な値はオフ扱い (勝手に登録しない)
+        assert_eq!(parse_settings("autostart=yes\n").autostart, Autostart::Off);
+        assert!(parse_settings("start_pad=1\n").start_pad);
+        assert!(!parse_settings("start_pad=0\n").start_pad);
+        assert!(!parse_settings("").start_pad);
     }
 
     #[test]
