@@ -1762,6 +1762,8 @@ const IDC_SHORTCUT: usize = 2006;
 const IDC_TASKBAR_SETTINGS: usize = 2007;
 const IDC_CALIB_SAVE: usize = 3001;
 const IDC_RESTART: usize = 2008;
+const IDC_CLOSE_BTN: usize = 2009;
+const IDC_RESTART_PRIV: usize = 2010;
 const WM_COMMAND: u32 = 0x0111;
 const WM_SETFONT: u32 = 0x0030;
 const BM_GETCHECK: u32 = 0x00F0;
@@ -1876,8 +1878,15 @@ fn open_settings(_main: Hwnd) {
         let chk_startpad = make_control(hwnd, "BUTTON", "アプリ起動時にパッドを有効にする", BS_AUTOCHECKBOX, sc(16), sc(136), sc(460), sc(24), IDC_STARTPAD);
         make_control(hwnd, "BUTTON", "デスクトップにショートカットを作成", 0, sc(16), sc(168), sc(300), sc(30), IDC_SHORTCUT);
         make_control(hwnd, "BUTTON", "Windows のタスクバー設定を開く", 0, sc(16), sc(206), sc(300), sc(30), IDC_TASKBAR_SETTINGS);
-        make_control(hwnd, "BUTTON", "再起動", 0, sc(228), sc(238), sc(136), sc(32), IDC_RESTART);
-        make_control(hwnd, "BUTTON", "保存して閉じる", 0, sc(372), sc(238), sc(128), sc(32), IDC_SAVE);
+        make_control(hwnd, "BUTTON", "再起動", 0, sc(16), sc(238), sc(104), sc(32), IDC_RESTART);
+        let priv_label = if is_elevated() {
+            "ユーザーとして再起動"
+        } else {
+            "管理者として再起動"
+        };
+        make_control(hwnd, "BUTTON", priv_label, 0, sc(128), sc(238), sc(196), sc(32), IDC_RESTART_PRIV);
+        make_control(hwnd, "BUTTON", "保存", 0, sc(332), sc(238), sc(80), sc(32), IDC_SAVE);
+        make_control(hwnd, "BUTTON", "閉じる", 0, sc(420), sc(238), sc(80), sc(32), IDC_CLOSE_BTN);
         let st = state();
         set_check(chk_autostart, st.autostart != Autostart::Off);
         set_check(radio_user, st.autostart != Autostart::Admin);
@@ -1895,6 +1904,46 @@ fn open_settings(_main: Hwnd) {
         });
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
+    }
+}
+
+/// 権限を切り替えて起動し直す。管理者→ユーザーはエクスプローラ経由
+/// (シェルが通常権限で起動してくれる)、ユーザー→管理者は runas (UAC)。
+/// 起動できたら現プロセスは終了する。失敗 (UAC キャンセル等) なら何もしない
+fn restart_other_privilege() {
+    let exe = exe_path_string();
+    let launched = if is_elevated() {
+        std::process::Command::new("explorer.exe").arg(&exe).spawn().is_ok()
+    } else {
+        let file = wide(&exe);
+        let verb = wide("runas");
+        let mut sei = ShellExecuteInfoW {
+            cb_size: std::mem::size_of::<ShellExecuteInfoW>() as u32,
+            f_mask: 0,
+            hwnd: 0,
+            lp_verb: verb.as_ptr(),
+            lp_file: file.as_ptr(),
+            lp_parameters: std::ptr::null(),
+            lp_directory: std::ptr::null(),
+            n_show: 1, // SW_SHOWNORMAL
+            h_inst_app: 0,
+            lp_id_list: std::ptr::null_mut(),
+            lp_class: std::ptr::null(),
+            hkey_class: 0,
+            dw_hot_key: 0,
+            h_icon: 0,
+            h_process: 0,
+        };
+        unsafe { ShellExecuteExW(&mut sei) != 0 }
+    };
+    if launched {
+        unsafe {
+            if MUTEX_HANDLE != 0 {
+                CloseHandle(MUTEX_HANDLE);
+                MUTEX_HANDLE = 0;
+            }
+            PostQuitMessage(0);
+        }
     }
 }
 
@@ -1922,15 +1971,21 @@ fn settings_save(hwnd: Hwnd) {
     st.autostart = target;
     st.start_pad = start_pad;
     save_settings();
-    unsafe {
-        DestroyWindow(hwnd);
-    }
+    // 「保存」は適用だけ (閉じるのは「閉じる」ボタンと ×)
 }
 
 unsafe extern "system" fn settings_wndproc(hwnd: Hwnd, msg: u32, w: usize, l: isize) -> Lresult {
     match msg {
         WM_COMMAND => {
             let id = w & 0xFFFF;
+            if id == IDC_CLOSE_BTN {
+                unsafe { DestroyWindow(hwnd) };
+                return 0;
+            }
+            if id == IDC_RESTART_PRIV {
+                restart_other_privilege();
+                return 0;
+            }
             if id == IDC_RESTART {
                 // 自分を起動し直して終了する (設定の反映確認用)。
                 // アップデート時の引き継ぎと同じ手順
