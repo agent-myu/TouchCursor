@@ -469,6 +469,10 @@ fn load_settings() {
     st.kb_fy = s.kb_fy;
     st.hint_fx = s.hint_fx;
     st.hint_fy = s.hint_fy;
+    st.hint_font_face = s.hint_font_face.clone();
+    st.hint_font_pt = s.hint_font_pt;
+    st.hint_font_bold = s.hint_font_bold;
+    st.hint_font_italic = s.hint_font_italic;
 }
 
 fn save_settings() {
@@ -489,6 +493,10 @@ fn save_settings() {
         kb_fy: st.kb_fy,
         hint_fx: st.hint_fx,
         hint_fy: st.hint_fy,
+        hint_font_face: st.hint_font_face.clone(),
+        hint_font_pt: st.hint_font_pt,
+        hint_font_bold: st.hint_font_bold,
+        hint_font_italic: st.hint_font_italic,
     };
     let _ = std::fs::write(settings_path(), touch_cursor::logic::settings_to_string(&s));
 }
@@ -830,6 +838,10 @@ struct State {
     kb_fy: f32,
     hint_fx: f32,      // 説明文の位置 (作業領域比、負なら中央)
     hint_fy: f32,
+    hint_font_face: String, // ヘルプのフォント名 (設定)
+    hint_font_pt: u32,      // ヘルプのフォントサイズ pt (設定)
+    hint_font_bold: bool,
+    hint_font_italic: bool,
     edit_target: u8,   // 移動中の要素 (0 なし, 1 キーボードボタン, 2 説明文)
     move_last_x: f32,  // 移動モード中の直前の指位置
     move_last_y: f32,
@@ -937,16 +949,29 @@ fn btn_rect() -> Rect {
     }
 }
 
-/// 説明文のフォントの高さ (DPI 連動)
+/// ヘルプのフォントの高さ (pt から DPI 連動で px 化)
 fn hint_font_height() -> i32 {
-    let dpi = unsafe { GetDpiForSystem() };
-    ((16.0 * dpi as f32 / 96.0).round() as i32).max(12)
+    let dpi = unsafe { GetDpiForSystem() } as i32;
+    ((state().hint_font_pt as i32 * dpi + 36) / 72).max(10)
+}
+
+/// ヘルプ用フォントを作る (高さ px と太さを指定)
+fn make_hint_font(height_px: i32, weight: i32) -> isize {
+    let st = state();
+    unsafe {
+        CreateFontW(
+            -height_px, 0, 0, 0, weight,
+            if st.hint_font_italic { 1 } else { 0 },
+            0, 0, 1, 0, 0, 3, 0,
+            wide(&st.hint_font_face).as_ptr(),
+        )
+    }
 }
 
 fn measure_hint_text(text: &str, fh: i32, weight: i32) -> i32 {
     unsafe {
         let dc = CreateCompatibleDC(0);
-        let font = CreateFontW(-fh, 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 3, 0, wide("Yu Gothic UI").as_ptr());
+        let font = make_hint_font(fh, weight);
         let old = SelectObject(dc, font);
         let w = wide(text);
         let mut sz = TextSize::default();
@@ -1082,6 +1107,67 @@ struct ChooseColorW {
 #[link(name = "comdlg32")]
 extern "system" {
     fn ChooseColorW(cc: *mut ChooseColorW) -> i32;
+    fn ChooseFontW(cf: *mut ChooseFontW) -> i32;
+}
+
+#[repr(C)]
+#[derive(Clone)]
+struct LogFontW {
+    height: i32,
+    width: i32,
+    escapement: i32,
+    orientation: i32,
+    weight: i32,
+    italic: u8,
+    underline: u8,
+    strike_out: u8,
+    char_set: u8,
+    out_precision: u8,
+    clip_precision: u8,
+    quality: u8,
+    pitch_and_family: u8,
+    face_name: [u16; 32],
+}
+
+impl Default for LogFontW {
+    fn default() -> Self {
+        LogFontW {
+            height: 0,
+            width: 0,
+            escapement: 0,
+            orientation: 0,
+            weight: 400,
+            italic: 0,
+            underline: 0,
+            strike_out: 0,
+            char_set: 1,
+            out_precision: 0,
+            clip_precision: 0,
+            quality: 0,
+            pitch_and_family: 0,
+            face_name: [0; 32],
+        }
+    }
+}
+
+#[repr(C)]
+struct ChooseFontW {
+    size: u32,
+    owner: Hwnd,
+    hdc: isize,
+    logfont: *mut LogFontW,
+    point_size: i32,
+    flags: u32,
+    rgb_colors: u32,
+    custom_data: isize,
+    hook: isize,
+    template_name: *const u16,
+    instance: isize,
+    style: *mut u16,
+    font_type: u16,
+    _pad: u16,
+    size_min: i32,
+    size_max: i32,
 }
 
 static mut CUSTOM_COLORS: [u32; 16] = [0; 16];
@@ -1731,7 +1817,7 @@ fn render_overlay(hwnd: Hwnd) {
             SetBkMode(mem_dc, TRANSPARENT_BK);
             SetTextColor(mem_dc, swap_rb(state().hint_color));
             let fh = hint_font_height();
-            let font = CreateFontW(-fh, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 3, 0, wide("Yu Gothic UI").as_ptr());
+            let font = make_hint_font(fh, if state().hint_font_bold { 700 } else { 400 });
             let old_font = SelectObject(mem_dc, font);
             let text = wide(&state().hint_text);
             let mut trc = hint_box();
@@ -1772,9 +1858,9 @@ fn render_overlay(hwnd: Hwnd) {
             DeleteObject(brush);
             // 案内は薄い文字だと背景に埋もれるので、不透明な帯+白太字で出す
             let gtext = if state().edit_target == 1 {
-                "キーボードボタンを移動中: スワイプで移動、タップで決定"
+                "仮想キーボード呼び出しパッドを移動中: スワイプで移動、タップで決定"
             } else {
-                "説明文を移動中: スワイプで移動、タップで決定"
+                "ヘルプを移動中: スワイプで移動、タップで決定"
             };
             let fh = (hint_font_height() as f32 * 1.4).round() as i32;
             let bw = measure_hint_text(gtext, fh, 600) + fh * 2;
@@ -1788,7 +1874,7 @@ fn render_overlay(hwnd: Hwnd) {
             DeleteObject(plate);
             SetBkMode(mem_dc, TRANSPARENT_BK);
             SetTextColor(mem_dc, 0x00FF_FFFF);
-            let font = CreateFontW(-fh, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 3, 0, wide("Yu Gothic UI").as_ptr());
+            let font = make_hint_font(fh, 600);
             let old_font = SelectObject(mem_dc, font);
             let text = wide(gtext);
             let mut trc = prc;
@@ -2045,6 +2131,7 @@ const IDC_CLOSE_BTN: usize = 2009;
 const IDC_SHORTCUT_CHK: usize = 2011;
 const IDC_MOVE_KB: usize = 2012;
 const IDC_MOVE_HINT: usize = 2018;
+const IDC_FONT_BTN: usize = 2019;
 const IDC_KB_SHOW: usize = 2013;
 const IDC_HINT_SHOW: usize = 2014;
 const IDC_HINT_TEXT: usize = 2015;
@@ -2071,6 +2158,10 @@ struct SettingsUi {
     swatch: Hwnd,
     color_rgb: u32,
     color_brush: isize,
+    font_face: String,
+    font_pt: u32,
+    font_bold: bool,
+    font_italic: bool,
     chk_autostart: Hwnd,
     radio_user: Hwnd,
     radio_admin: Hwnd,
@@ -2145,7 +2236,7 @@ fn open_settings(main: Hwnd) {
         // 窓・部品・フォントを丸ごと拡大する
         let dpi_scale = GetDpiForSystem() as f32 / 96.0;
         let sc = |v: i32| (v as f32 * dpi_scale).round() as i32;
-        let (w, h) = (sc(520), sc(470));
+        let (w, h) = (sc(520), sc(530));
         let title = wide("TouchCursor 設定");
         let hwnd = CreateWindowExW(
             0,
@@ -2174,17 +2265,18 @@ fn open_settings(main: Hwnd) {
         make_control(hwnd, "STATIC", "管理者権限はタスクスケジューラへの登録です（登録・解除のときに UAC が出ます）", 0, sc(36), sc(132), sc(460), sc(18), 0);
         let chk_startpad = make_control(hwnd, "BUTTON", "アプリ起動時にパッドを有効にする", BS_AUTOCHECKBOX, sc(16), sc(162), sc(460), sc(24), IDC_STARTPAD);
         make_control(hwnd, "BUTTON", "Windows のタスクバー設定を開く", 0, sc(16), sc(192), sc(300), sc(30), IDC_TASKBAR_SETTINGS);
-        make_control(hwnd, "STATIC", "パッドの表示", 0, sc(16), sc(236), sc(460), sc(18), 0);
-        let chk_kb_show = make_control(hwnd, "BUTTON", "キーボードボタンを表示する", BS_AUTOCHECKBOX, sc(16), sc(260), sc(230), sc(24), IDC_KB_SHOW);
-        let chk_hint_show = make_control(hwnd, "BUTTON", "説明文を表示する", BS_AUTOCHECKBOX, sc(256), sc(260), sc(244), sc(24), IDC_HINT_SHOW);
-        make_control(hwnd, "STATIC", "文言", 0, sc(16), sc(296), sc(44), sc(22), 0);
-        let edit_text = make_control(hwnd, "EDIT", "", 0x0080_0000 | 0x0000_0080, sc(64), sc(292), sc(436), sc(26), IDC_HINT_TEXT);
-        make_control(hwnd, "BUTTON", "文字の色", 0, sc(16), sc(328), sc(110), sc(28), IDC_COLOR_BTN);
-        let swatch = make_control(hwnd, "STATIC", "", 0, sc(134), sc(328), sc(36), sc(28), IDC_COLOR_SWATCH);
-        make_control(hwnd, "BUTTON", "ボタンを移動", 0, sc(196), sc(328), sc(148), sc(28), IDC_MOVE_KB);
-        make_control(hwnd, "BUTTON", "説明文を移動", 0, sc(352), sc(328), sc(148), sc(28), IDC_MOVE_HINT);
-        make_control(hwnd, "BUTTON", "保存", 0, sc(332), sc(368), sc(80), sc(32), IDC_SAVE);
-        make_control(hwnd, "BUTTON", "閉じる", 0, sc(420), sc(368), sc(80), sc(32), IDC_CLOSE_BTN);
+        make_control(hwnd, "STATIC", "パッドの設定", 0, sc(16), sc(236), sc(460), sc(18), 0);
+        let chk_kb_show = make_control(hwnd, "BUTTON", "仮想キーボード呼び出しパッドを表示する", BS_AUTOCHECKBOX, sc(16), sc(258), sc(484), sc(24), IDC_KB_SHOW);
+        make_control(hwnd, "BUTTON", "表示位置を調整", 0, sc(36), sc(286), sc(180), sc(28), IDC_MOVE_KB);
+        let chk_hint_show = make_control(hwnd, "BUTTON", "有効時にヘルプを表示する", BS_AUTOCHECKBOX, sc(16), sc(326), sc(484), sc(24), IDC_HINT_SHOW);
+        make_control(hwnd, "BUTTON", "表示位置を調整", 0, sc(36), sc(354), sc(180), sc(28), IDC_MOVE_HINT);
+        make_control(hwnd, "STATIC", "文言", 0, sc(16), sc(394), sc(44), sc(22), 0);
+        let edit_text = make_control(hwnd, "EDIT", "", 0x0080_0000 | 0x0000_0080, sc(64), sc(390), sc(436), sc(26), IDC_HINT_TEXT);
+        make_control(hwnd, "BUTTON", "文字の色", 0, sc(16), sc(424), sc(110), sc(28), IDC_COLOR_BTN);
+        let swatch = make_control(hwnd, "STATIC", "", 0, sc(134), sc(424), sc(36), sc(28), IDC_COLOR_SWATCH);
+        make_control(hwnd, "BUTTON", "フォント", 0, sc(196), sc(424), sc(110), sc(28), IDC_FONT_BTN);
+        make_control(hwnd, "BUTTON", "保存", 0, sc(332), sc(460), sc(80), sc(32), IDC_SAVE);
+        make_control(hwnd, "BUTTON", "閉じる", 0, sc(420), sc(460), sc(80), sc(32), IDC_CLOSE_BTN);
         let st = state();
         set_check(chk_shortcut, shortcut_path().exists());
         set_check(chk_autostart, st.autostart != Autostart::Off);
@@ -2206,6 +2298,10 @@ fn open_settings(main: Hwnd) {
             swatch,
             color_rgb: st.hint_color,
             color_brush,
+            font_face: st.hint_font_face.clone(),
+            font_pt: st.hint_font_pt,
+            font_bold: st.hint_font_bold,
+            font_italic: st.hint_font_italic,
             chk_autostart,
             radio_user,
             radio_admin,
@@ -2232,6 +2328,12 @@ fn settings_save(hwnd: Hwnd) {
     let kb_show = get_check(ui.chk_kb_show);
     let hint_show = get_check(ui.chk_hint_show);
     let hint_color = ui.color_rgb;
+    let (font_face, font_pt, font_bold, font_italic) = (
+        ui.font_face.clone(),
+        ui.font_pt,
+        ui.font_bold,
+        ui.font_italic,
+    );
     let mut tbuf = [0u16; 128];
     let tlen = unsafe { GetWindowTextW(ui.edit_text, tbuf.as_mut_ptr(), 128) };
     let hint_text = {
@@ -2264,6 +2366,10 @@ fn settings_save(hwnd: Hwnd) {
     st.hint_show = hint_show;
     st.hint_text = hint_text;
     st.hint_color = hint_color;
+    st.hint_font_face = font_face;
+    st.hint_font_pt = font_pt;
+    st.hint_font_bold = font_bold;
+    st.hint_font_italic = font_italic;
     save_settings();
     // パッド表示中なら見た目へ即反映する
     if state().mode == Mode::Pad && unsafe { SETTINGS_MAIN } != 0 {
@@ -2311,6 +2417,49 @@ unsafe extern "system" fn settings_wndproc(hwnd: Hwnd, msg: u32, w: usize, l: is
                             ui.color_brush = CreateSolidBrush(cc.rgb_result);
                             InvalidateRect(ui.swatch, std::ptr::null(), 1);
                         }
+                    }
+                }
+                return 0;
+            }
+            if id == IDC_FONT_BTN {
+                if let Some(ui) = unsafe { SETTINGS_UI.as_mut() } {
+                    let mut lf = LogFontW::default();
+                    let dpi = unsafe { GetDpiForSystem() } as i32;
+                    lf.height = -((ui.font_pt as i32 * dpi + 36) / 72);
+                    lf.weight = if ui.font_bold { 700 } else { 400 };
+                    lf.italic = if ui.font_italic { 1 } else { 0 };
+                    for (i, u) in ui.font_face.encode_utf16().take(31).enumerate() {
+                        lf.face_name[i] = u;
+                    }
+                    let mut cf = ChooseFontW {
+                        size: std::mem::size_of::<ChooseFontW>() as u32,
+                        owner: hwnd,
+                        hdc: 0,
+                        logfont: &mut lf,
+                        point_size: 0,
+                        flags: 0x0000_0001 | 0x0000_0040, // CF_SCREENFONTS | CF_INITTOLOGFONTSTRUCT
+                        rgb_colors: 0,
+                        custom_data: 0,
+                        hook: 0,
+                        template_name: std::ptr::null(),
+                        instance: 0,
+                        style: std::ptr::null_mut(),
+                        font_type: 0,
+                        _pad: 0,
+                        size_min: 0,
+                        size_max: 0,
+                    };
+                    if unsafe { ChooseFontW(&mut cf) } != 0 {
+                        let end = lf.face_name.iter().position(|&c| c == 0).unwrap_or(32);
+                        let face = String::from_utf16_lossy(&lf.face_name[..end]);
+                        if !face.is_empty() {
+                            ui.font_face = face;
+                        }
+                        if cf.point_size > 0 {
+                            ui.font_pt = (((cf.point_size + 5) / 10) as u32).clamp(6, 72);
+                        }
+                        ui.font_bold = lf.weight >= 600;
+                        ui.font_italic = lf.italic != 0;
                     }
                 }
                 return 0;
@@ -2957,6 +3106,10 @@ fn main() {
             kb_fy: 0.93,
             hint_fx: -1.0,
             hint_fy: 1.0,
+            hint_font_face: "Yu Gothic UI".to_string(),
+            hint_font_pt: 12,
+            hint_font_bold: false,
+            hint_font_italic: false,
             edit_target: 0,
             move_last_x: 0.0,
             move_last_y: 0.0,

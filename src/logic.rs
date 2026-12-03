@@ -46,6 +46,14 @@ pub struct Settings {
     /// 説明文の位置 (作業領域に対する左上の比率。fx が負なら中央)
     pub hint_fx: f32,
     pub hint_fy: f32,
+    /// ヘルプのフォント名
+    pub hint_font_face: String,
+    /// ヘルプのフォントサイズ (pt)
+    pub hint_font_pt: u32,
+    /// ヘルプを太字にするか
+    pub hint_font_bold: bool,
+    /// ヘルプを斜体にするか
+    pub hint_font_italic: bool,
 }
 
 /// 説明文の既定文言
@@ -69,6 +77,10 @@ impl Default for Settings {
             kb_fy: 0.93,
             hint_fx: -1.0,
             hint_fy: 1.0,
+            hint_font_face: "Yu Gothic UI".to_string(),
+            hint_font_pt: 12,
+            hint_font_bold: false,
+            hint_font_italic: false,
         }
     }
 }
@@ -156,6 +168,24 @@ pub fn parse_settings(text: &str) -> Settings {
                     }
                 }
             }
+            "hint_font" => {
+                if !val.is_empty() {
+                    s.hint_font_face = val.to_string();
+                }
+            }
+            "hint_font_pt" => {
+                if let Ok(v) = val.parse::<u32>() {
+                    if (6..=72).contains(&v) {
+                        s.hint_font_pt = v;
+                    }
+                }
+            }
+            "hint_font_bold" => {
+                s.hint_font_bold = val == "1";
+            }
+            "hint_font_italic" => {
+                s.hint_font_italic = val == "1";
+            }
             _ => {}
         }
     }
@@ -171,7 +201,7 @@ pub fn settings_to_string(s: &Settings) -> String {
         Autostart::Admin => "admin",
     };
     format!(
-        "arb_window_ms={}\nlongpress_ms={}\ngain={:.2}\ntap_max_move_px={:.0}\nautostart={}\nstart_pad={}\nshortcut={}\nkb_show={}\nhint_show={}\nhint_text={}\nhint_color={:06X}\nkb_pos={:.3},{:.3}\nhint_pos={:.3},{:.3}\n",
+        "arb_window_ms={}\nlongpress_ms={}\ngain={:.2}\ntap_max_move_px={:.0}\nautostart={}\nstart_pad={}\nshortcut={}\nkb_show={}\nhint_show={}\nhint_text={}\nhint_color={:06X}\nkb_pos={:.3},{:.3}\nhint_pos={:.3},{:.3}\nhint_font={}\nhint_font_pt={}\nhint_font_bold={}\nhint_font_italic={}\n",
         s.arb_window_ms,
         s.longpress_ms,
         s.gain,
@@ -186,7 +216,11 @@ pub fn settings_to_string(s: &Settings) -> String {
         s.kb_fx,
         s.kb_fy,
         s.hint_fx,
-        s.hint_fy
+        s.hint_fy,
+        s.hint_font_face.replace(['\n', '\r'], " "),
+        s.hint_font_pt,
+        if s.hint_font_bold { 1 } else { 0 },
+        if s.hint_font_italic { 1 } else { 0 }
     )
 }
 
@@ -292,6 +326,10 @@ mod tests {
             kb_fy: 0.25,
             hint_fx: 0.1,
             hint_fy: 0.9,
+            hint_font_face: "Meiryo UI".to_string(),
+            hint_font_pt: 14,
+            hint_font_bold: true,
+            hint_font_italic: true,
         };
         assert_eq!(parse_settings(&settings_to_string(&s)), s);
     }
