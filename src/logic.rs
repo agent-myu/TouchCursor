@@ -136,6 +136,22 @@ pub fn deadzone_from_jitter(tap_max_px: f32, drag_max_px: f32) -> f32 {
     (tap_max_px.max(drag_max_px) + 12.0).clamp(15.0, 70.0)
 }
 
+// ---------- バージョン ----------
+
+/// "v0.10.0" のような文字列を (major, minor, patch) にする。
+/// 解釈できない部分は 0。3番目は数字以外の文字の前までを読む
+pub fn parse_version(s: &str) -> (u32, u32, u32) {
+    let mut it = s.trim_start_matches('v').split('.');
+    let a = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let b = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let c = it
+        .next()
+        .and_then(|v| v.split(|ch: char| !ch.is_ascii_digit()).next())
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    (a, b, c)
+}
+
 // ---------- ジェスチャ分類 ----------
 
 /// タップ成立: 接地が TAP_MAX_MS 以内・動いていない・1本指だけ
@@ -230,6 +246,15 @@ mod tests {
         assert_eq!(deadzone_from_jitter(5.0, 9.0), 21.0); // 大きい方+12
         assert_eq!(deadzone_from_jitter(0.0, 0.0), 15.0); // 下限クランプ
         assert_eq!(deadzone_from_jitter(100.0, 0.0), 70.0); // 上限クランプ
+    }
+
+    #[test]
+    fn version_parsing() {
+        assert_eq!(parse_version("v0.10.0"), (0, 10, 0));
+        assert_eq!(parse_version("0.9.1"), (0, 9, 1));
+        assert!(parse_version("v0.10.0") > parse_version("v0.9.9"));
+        assert_eq!(parse_version(""), (0, 0, 0));
+        assert_eq!(parse_version("v1.2.3-beta"), (1, 2, 3));
     }
 
     #[test]

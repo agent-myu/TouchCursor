@@ -1,5 +1,5 @@
 #![windows_subsystem = "windows"]
-// touch-cursor — 仕様は SPEC.md、純粋ロジックと単体テストは src/logic.rs
+// TouchCursor — 仕様は SPEC.md、純粋ロジックと単体テストは src/logic.rs
 // - トレイアイコン常駐、タップでパッド表示/隠す
 // - パッド: ドラッグ=相対カーソル移動(自前カーソル描画+実カーソル同期)
 //           タップ=左クリック / 長押し=右クリック / 2本指上下=ホイール
@@ -352,6 +352,7 @@ struct ShellExecuteInfoW {
 #[link(name = "shell32")]
 extern "system" {
     fn ShellExecuteExW(info: *mut ShellExecuteInfoW) -> i32;
+    fn SHGetKnownFolderPath(id: *const Guid, flags: u32, token: isize, path: *mut *mut u16) -> i32;
 }
 
 const ERROR_ALREADY_EXISTS: u32 = 183;
@@ -458,6 +459,173 @@ fn save_settings() {
     let _ = std::fs::write(settings_path(), touch_cursor::logic::settings_to_string(&s));
 }
 
+// ---------- 配置 (AppData への自己展開) とショートカット ----------
+
+fn install_dir() -> std::path::PathBuf {
+    let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".to_string());
+    std::path::PathBuf::from(base).join("TouchCursor")
+}
+
+const FOLDERID_DESKTOP: Guid = Guid {
+    d1: 0xB4BFCC3A,
+    d2: 0xDB2C,
+    d3: 0x424C,
+    d4: [0xB0, 0x29, 0x7F, 0xE9, 0x9A, 0x87, 0xC6, 0x41],
+};
+
+fn desktop_dir() -> std::path::PathBuf {
+    unsafe {
+        let mut ptr: *mut u16 = std::ptr::null_mut();
+        let hr = SHGetKnownFolderPath(&FOLDERID_DESKTOP, 0, 0, &mut ptr);
+        if hr == 0 && !ptr.is_null() {
+            let mut len = 0;
+            while *ptr.add(len) != 0 {
+                len += 1;
+            }
+            let s = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+            CoTaskMemFree(ptr as *mut c_void);
+            return std::path::PathBuf::from(s);
+        }
+    }
+    let home = std::env::var("USERPROFILE").unwrap_or_default();
+    std::path::PathBuf::from(home).join("Desktop")
+}
+
+const CLSID_SHELL_LINK: Guid = Guid {
+    d1: 0x00021401,
+    d2: 0,
+    d3: 0,
+    d4: [0xC0, 0, 0, 0, 0, 0, 0, 0x46],
+};
+const IID_ISHELL_LINK_W: Guid = Guid {
+    d1: 0x000214F9,
+    d2: 0,
+    d3: 0,
+    d4: [0xC0, 0, 0, 0, 0, 0, 0, 0x46],
+};
+const IID_IPERSIST_FILE: Guid = Guid {
+    d1: 0x0000010B,
+    d2: 0,
+    d3: 0,
+    d4: [0xC0, 0, 0, 0, 0, 0, 0, 0x46],
+};
+
+/// デスクトップに TouchCursor.lnk を作る (IShellLink)。
+/// パッドの COM 利用と同じ素朴な vtable 呼び出しで済ませる
+fn create_desktop_shortcut_for(exe: &str) -> bool {
+    unsafe {
+        let hr = CoInitializeEx(std::ptr::null_mut(), 0x2); // APARTMENTTHREADED
+        let should_uninit = hr == 0 || hr == 1;
+        let mut obj: *mut c_void = std::ptr::null_mut();
+        // CLSCTX_INPROC_SERVER = 0x1
+        let created = CoCreateInstance(
+            &CLSID_SHELL_LINK,
+            std::ptr::null_mut(),
+            0x1,
+            &IID_ISHELL_LINK_W,
+            &mut obj,
+        ) == 0
+            && !obj.is_null();
+        let mut result = false;
+        if created {
+            let vtbl = *(obj as *const *const usize);
+            let set_path: extern "system" fn(*mut c_void, *const u16) -> i32 =
+                std::mem::transmute(*vtbl.add(20));
+            let set_workdir: extern "system" fn(*mut c_void, *const u16) -> i32 =
+                std::mem::transmute(*vtbl.add(9));
+            let set_icon: extern "system" fn(*mut c_void, *const u16, i32) -> i32 =
+                std::mem::transmute(*vtbl.add(17));
+            let exe_w = wide(exe);
+            set_path(obj, exe_w.as_ptr());
+            if let Some(dir) = std::path::Path::new(exe).parent() {
+                let d = wide(&dir.to_string_lossy());
+                set_workdir(obj, d.as_ptr());
+            }
+            set_icon(obj, exe_w.as_ptr(), 0);
+            let qi: extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32 =
+                std::mem::transmute(*vtbl.add(0));
+            let mut pf: *mut c_void = std::ptr::null_mut();
+            if qi(obj, &IID_IPERSIST_FILE, &mut pf) == 0 && !pf.is_null() {
+                let pv = *(pf as *const *const usize);
+                let save: extern "system" fn(*mut c_void, *const u16, i32) -> i32 =
+                    std::mem::transmute(*pv.add(5));
+                let lnk = desktop_dir().join("TouchCursor.lnk");
+                let lnk_w = wide(&lnk.to_string_lossy());
+                result = save(pf, lnk_w.as_ptr(), 1) == 0;
+                let rel: extern "system" fn(*mut c_void) -> u32 =
+                    std::mem::transmute(*pv.add(2));
+                rel(pf);
+            }
+            let release: extern "system" fn(*mut c_void) -> u32 =
+                std::mem::transmute(*vtbl.add(2));
+            release(obj);
+        }
+        if should_uninit {
+            CoUninitialize();
+        }
+        result
+    }
+}
+
+fn create_desktop_shortcut() -> bool {
+    create_desktop_shortcut_for(&exe_path_string())
+}
+
+/// 起動役: 配置先以外から起動されたら、自分を配置先
+/// (%LocalAppData%\TouchCursor) へ置いて配置先から起動し直す。
+/// true を返したら、このプロセスは役目を終えて終了する
+fn bootstrap() -> bool {
+    let cur = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(_) => return false,
+    };
+    let dir = install_dir();
+    let target = dir.join("TouchCursor.exe");
+    if cur.to_string_lossy().eq_ignore_ascii_case(&target.to_string_lossy()) {
+        return false; // 配置先から起動された = 本体
+    }
+    let _ = std::fs::create_dir_all(&dir);
+    let my_ver = touch_cursor::logic::parse_version(env!("CARGO_PKG_VERSION"));
+    let ver_file = dir.join("version.txt");
+    let installed_ver = std::fs::read_to_string(&ver_file)
+        .map(|t| touch_cursor::logic::parse_version(t.trim()))
+        .unwrap_or((0, 0, 0));
+    if !target.exists() || my_ver > installed_ver {
+        // 配置先が実行中でも入れ替えられるようリネーム方式で差し替える
+        let old = dir.join("TouchCursor.old");
+        let _ = std::fs::remove_file(&old);
+        if target.exists() {
+            let _ = std::fs::rename(&target, &old);
+        }
+        if std::fs::copy(&cur, &target).is_ok() {
+            let _ = std::fs::write(&ver_file, env!("CARGO_PKG_VERSION"));
+            // ini の引き継ぎ (配置先に無ければ、起動役の隣から移す)
+            let dst_ini = dir.join("TouchCursor.ini");
+            if !dst_ini.exists() {
+                if let Some(cur_dir) = cur.parent() {
+                    for name in ["TouchCursor.ini", "touch-cursor.ini"] {
+                        let src_ini = cur_dir.join(name);
+                        if src_ini.exists() {
+                            let _ = std::fs::copy(&src_ini, &dst_ini);
+                            break;
+                        }
+                    }
+                }
+            }
+        } else if old.exists() {
+            let _ = std::fs::rename(&old, &target); // 失敗したら元に戻す
+        }
+    }
+    // デスクトップショートカット (無ければ作る)
+    if !desktop_dir().join("TouchCursor.lnk").exists() {
+        create_desktop_shortcut_for(&target.to_string_lossy());
+    }
+    match std::process::Command::new(&target).spawn() {
+        Ok(_) => true,
+        Err(_) => false, // 配置先を起動できないなら手元の exe で動く
+    }
+}
+
 // ---------- 自動起動 ----------
 // ユーザー権限: HKCU の Run キー (昇格なし)
 // 管理者権限: タスクスケジューラ (Run キーからは昇格起動できないため)。
@@ -554,10 +722,7 @@ fn elevate_autostart(on: bool) -> bool {
 fn apply_autostart(old: touch_cursor::logic::Autostart, new: touch_cursor::logic::Autostart) -> bool {
     use touch_cursor::logic::Autostart;
     if old == new {
-        if new == Autostart::User {
-            set_user_run(true); // 登録パスを現在の exe 位置へ直す
-        }
-        return true;
+        return true; // 登録先は配置先で固定なので、書き直しは不要
     }
     match old {
         Autostart::User => {
@@ -795,6 +960,7 @@ extern "system" {
     fn CoInitializeEx(reserved: *mut c_void, coinit: u32) -> i32;
     fn CoCreateInstance(clsid: *const Guid, outer: *mut c_void, ctx: u32, iid: *const Guid, out: *mut *mut c_void) -> i32;
     fn CoUninitialize();
+    fn CoTaskMemFree(ptr: *mut c_void);
 }
 
 /// 仮想キーボードを開く。TabTip.exe を起動するだけでは Windows 11 で
@@ -835,7 +1001,7 @@ fn kb_rect() -> Rect {
 // ---------- トレイアイコン ----------
 fn tray_data(hwnd: Hwnd) -> NotifyIconDataW {
     let mut tip = [0u16; 128];
-    for (i, c) in "touch-cursor".encode_utf16().enumerate() {
+    for (i, c) in "TouchCursor".encode_utf16().enumerate() {
         tip[i] = c;
     }
     NotifyIconDataW {
@@ -867,7 +1033,7 @@ fn tray_menu(hwnd: Hwnd) {
         // 先頭に現行バージョンを表示する (押せない項目)。
         // パッドの表示/非表示はメニューから外した (ホットキーと
         // トレイアイコンの左クリックで足りるため)
-        let ver_label = wide(&format!("touch-cursor v{}", env!("CARGO_PKG_VERSION")));
+        let ver_label = wide(&format!("TouchCursor v{}", env!("CARGO_PKG_VERSION")));
         AppendMenuW(menu, 0x0003, 0, ver_label.as_ptr()); // MF_DISABLED | MF_GRAYED
         AppendMenuW(menu, 0x0800, 0, std::ptr::null()); // セパレータ
         AppendMenuW(menu, 0, MENU_CALIB, wide("キャリブレーション").as_ptr());
@@ -1286,19 +1452,12 @@ fn render_overlay(hwnd: Hwnd) {
 // ---------- アップデート確認 (手動) ----------
 fn msgbox(hwnd: Hwnd, text: &str, typ: u32) -> i32 {
     unsafe {
-        MessageBoxW(hwnd, wide(text).as_ptr(), wide("touch-cursor").as_ptr(), typ | MB_ICONINFORMATION)
+        MessageBoxW(hwnd, wide(text).as_ptr(), wide("TouchCursor").as_ptr(), typ | MB_ICONINFORMATION)
     }
 }
 
 fn parse_version(s: &str) -> (u32, u32, u32) {
-    let mut it = s.trim_start_matches('v').split('.');
-    let a = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
-    let b = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
-    let c = it.next()
-        .and_then(|v| v.split(|ch: char| !ch.is_ascii_digit()).next())
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
-    (a, b, c)
+    touch_cursor::logic::parse_version(s)
 }
 
 fn curl_err(prefix: &str, out: &std::process::Output) -> String {
@@ -1323,7 +1482,7 @@ fn check_update(hwnd: Hwnd) {
             "NUL",
             "-w",
             "%{url_effective}",
-            "https://github.com/agent-myu/touch-cursor/releases/latest",
+            "https://github.com/agent-myu/TouchCursor/releases/latest",
         ])
         .creation_flags(CREATE_NO_WINDOW)
         .output();
@@ -1354,7 +1513,7 @@ fn check_update(hwnd: Hwnd) {
         return;
     }
     let url = format!(
-        "https://github.com/agent-myu/touch-cursor/releases/download/{}/touch-cursor.zip",
+        "https://github.com/agent-myu/TouchCursor/releases/download/{}/TouchCursor.zip",
         tag
     );
     if msgbox(
@@ -1366,10 +1525,10 @@ fn check_update(hwnd: Hwnd) {
         refresh_tray_icon(hwnd);
         return;
     }
-    let dir = std::env::temp_dir().join("touch-cursor-update");
+    let dir = std::env::temp_dir().join("TouchCursor-update");
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::create_dir_all(&dir);
-    let zip = dir.join("touch-cursor.zip");
+    let zip = dir.join("TouchCursor.zip");
     let dl = std::process::Command::new("curl.exe")
         .args(["-fsSL", "-o", zip.to_str().unwrap_or(""), &url])
         .creation_flags(CREATE_NO_WINDOW)
@@ -1396,7 +1555,7 @@ fn check_update(hwnd: Hwnd) {
         msgbox(hwnd, "展開に失敗しました", MB_OK);
         return;
     }
-    let new_exe = dir.join("touch-cursor.exe");
+    let new_exe = dir.join("TouchCursor.exe");
     let cur_exe = match std::env::current_exe() {
         Ok(p) => p,
         Err(_) => return,
@@ -1506,6 +1665,7 @@ const IDC_SCOPE_USER: usize = 2002;
 const IDC_SCOPE_ADMIN: usize = 2003;
 const IDC_STARTPAD: usize = 2004;
 const IDC_SAVE: usize = 2005;
+const IDC_SHORTCUT: usize = 2006;
 const WM_COMMAND: u32 = 0x0111;
 const WM_SETFONT: u32 = 0x0030;
 const BM_GETCHECK: u32 = 0x00F0;
@@ -1582,8 +1742,8 @@ fn open_settings(_main: Hwnd) {
         };
         RegisterClassW(&wc);
         let (sw, sh) = (GetSystemMetrics(0), GetSystemMetrics(1));
-        let (w, h) = (520, 280);
-        let title = wide("touch-cursor 設定");
+        let (w, h) = (520, 316);
+        let title = wide("TouchCursor 設定");
         let hwnd = CreateWindowExW(
             0,
             class_name.as_ptr(),
@@ -1607,7 +1767,9 @@ fn open_settings(_main: Hwnd) {
         let radio_admin = make_control(hwnd, "BUTTON", "管理者権限で起動する", BS_AUTORADIOBUTTON, 36, 72, 440, 24, IDC_SCOPE_ADMIN);
         make_control(hwnd, "STATIC", "管理者権限はタスクスケジューラへの登録です（登録・解除のときに UAC が出ます）", 0, 36, 100, 460, 18, 0);
         let chk_startpad = make_control(hwnd, "BUTTON", "アプリ起動時にパッドを有効にする", BS_AUTOCHECKBOX, 16, 136, 460, 24, IDC_STARTPAD);
-        make_control(hwnd, "BUTTON", "保存して閉じる", 0, 372, 196, 128, 32, IDC_SAVE);
+        make_control(hwnd, "BUTTON", "デスクトップにショートカットを作成", 0, 16, 168, 300, 30, IDC_SHORTCUT);
+        make_control(hwnd, "STATIC", "タスクバーに固定するには、ショートカットを右クリック → その他のオプション → タスクバーにピン留め", 0, 16, 206, 480, 18, 0);
+        make_control(hwnd, "BUTTON", "保存して閉じる", 0, 372, 238, 128, 32, IDC_SAVE);
         let st = state();
         set_check(chk_autostart, st.autostart != Autostart::Off);
         set_check(radio_user, st.autostart != Autostart::Admin);
@@ -1641,7 +1803,7 @@ fn settings_save(hwnd: Hwnd) {
     let st = state();
     if !apply_autostart(st.autostart, target) {
         let text = wide("自動起動の登録に失敗しました。UAC がキャンセルされた可能性があります。");
-        let cap = wide("touch-cursor 設定");
+        let cap = wide("TouchCursor 設定");
         unsafe {
             MessageBoxW(hwnd, text.as_ptr(), cap.as_ptr(), 0x0000_0010); // MB_ICONERROR
         }
@@ -1660,6 +1822,19 @@ unsafe extern "system" fn settings_wndproc(hwnd: Hwnd, msg: u32, w: usize, l: is
     match msg {
         WM_COMMAND => {
             let id = w & 0xFFFF;
+            if id == IDC_SHORTCUT {
+                let ok = create_desktop_shortcut();
+                msgbox(
+                    hwnd,
+                    if ok {
+                        "デスクトップにショートカットを作成しました"
+                    } else {
+                        "ショートカットの作成に失敗しました"
+                    },
+                    MB_OK,
+                );
+                return 0;
+            }
             if id == IDC_SAVE {
                 settings_save(hwnd);
             } else if id == IDC_AUTOSTART {
@@ -1692,7 +1867,7 @@ unsafe extern "system" fn settings_wndproc(hwnd: Hwnd, msg: u32, w: usize, l: is
 
 // ---------- キャリブレーション ----------
 // 実際にタップ/ダブルタップ/長押し/ドラッグをやってもらい、指の実測で
-// 仲裁ウィンドウ・長押し時間・ドラッグ開始量を決める。結果は touch-cursor.ini。
+// 仲裁ウィンドウ・長押し時間・ドラッグ開始量を決める。結果は TouchCursor.ini。
 const WS_CAPTION: u32 = 0x00C0_0000;
 const WS_SYSMENU: u32 = 0x0008_0000;
 const SW_SHOW: i32 = 5;
@@ -1804,7 +1979,7 @@ fn open_calibration(main: Hwnd) {
         let hwnd = CreateWindowExW(
             0,
             wide("TouchCursorCalib").as_ptr(),
-            wide("touch-cursor キャリブレーション").as_ptr(),
+            wide("TouchCursor キャリブレーション").as_ptr(),
             WS_CAPTION | WS_SYSMENU,
             (sw - w) / 2,
             (sh - h) / 2,
@@ -2156,6 +2331,10 @@ fn main() {
             std::process::exit(run_schtasks(argv[2] == "on", &argv[3]));
         }
     }
+    // 配置先以外から起動されたら、配置して配置先から起動し直す (起動役)
+    if bootstrap() {
+        return;
+    }
     if !acquire_instance_lock() {
         return; // 既に起動している
     }
@@ -2190,7 +2369,7 @@ fn main() {
         let hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
             class_name.as_ptr(),
-            wide("touch-cursor").as_ptr(),
+            wide("TouchCursor").as_ptr(),
             WS_POPUP,
             0,
             0,
@@ -2259,11 +2438,7 @@ fn main() {
         if state().start_pad {
             set_mode(hwnd, Mode::Pad);
         }
-        // ユーザー権限の自動起動は、登録パスを現在の exe 位置へ自己修復する
-        if state().autostart == touch_cursor::logic::Autostart::User {
-            set_user_run(true);
-        }
-        // 初回起動 (touch-cursor.ini が無い) はキャリブレーションを
+        // 初回起動 (TouchCursor.ini が無い) はキャリブレーションを
         // 自動で開く。「保存して閉じる」で ini ができれば次回は出ない
         if !settings_path().exists() {
             open_calibration(hwnd);

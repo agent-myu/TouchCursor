@@ -25,7 +25,13 @@ jobs:
       - name: Package (zip, so browsers don't block the download)
         shell: pwsh
         run: |
-          Compress-Archive -Path target/release/touch-cursor.exe -DestinationPath touch-cursor.zip
+          Compress-Archive -Path target/release/TouchCursor.exe -DestinationPath TouchCursor.zip
+          # 旧版 (v0.10.0 以前) のアップデータ向けの橋渡し:
+          # 中身は新版のバイナリで、ファイル名だけ旧名にしてある。
+          # 旧アップデータがこれで自分を差し替えると、次回起動時に
+          # 新しい配置 (%LocalAppData%\TouchCursor) へ自動で移行する
+          Copy-Item target/release/TouchCursor.exe touch-cursor.exe
+          Compress-Archive -Path touch-cursor.exe -DestinationPath touch-cursor.zip
 
       - name: Create or update release
         shell: pwsh
@@ -37,7 +43,7 @@ jobs:
           } else {
             $tag = "v0.1.0"
           }
-          gh release create $tag touch-cursor.zip --title "touch-cursor $tag" --notes "touch-cursor release ($tag). Download touch-cursor.zip and extract it." 2>$null
+          gh release create $tag TouchCursor.zip touch-cursor.zip --title "TouchCursor $tag" --notes "TouchCursor release ($tag). Download TouchCursor.zip and extract it." 2>$null
           if ($LASTEXITCODE -ne 0) {
-            gh release upload $tag touch-cursor.zip --clobber
+            gh release upload $tag TouchCursor.zip touch-cursor.zip --clobber
           }
