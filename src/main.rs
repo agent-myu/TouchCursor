@@ -263,6 +263,10 @@ extern "system" {
     fn LoadCursorW(instance: Hinstance, name: usize) -> isize;
     fn LoadIconW(instance: Hinstance, name: usize) -> isize;
     fn CreateIconFromResourceEx(res: *const u8, size: u32, is_icon: i32, version: u32, cx: i32, cy: i32, flags: u32) -> isize;
+    fn GetIconInfo(icon: isize, info: *mut IconInfo) -> i32;
+    fn CreateIconIndirect(info: *const IconInfo) -> isize;
+    fn DrawIconEx(hdc: isize, x: i32, y: i32, icon: isize, cx: i32, cy: i32, step: u32, flicker: isize, flags: u32) -> i32;
+    fn GetCurrentProcess() -> isize;
     fn RegisterHotKey(hwnd: Hwnd, id: i32, mods: u32, vk: u32) -> i32;
     fn UnregisterHotKey(hwnd: Hwnd, id: i32) -> i32;
     fn InvalidateRect(hwnd: Hwnd, rect: *const Rect, erase: i32) -> i32;
@@ -330,6 +334,8 @@ extern "system" {
     fn RegSetValueExW(key: isize, name: *const u16, res: u32, typ: u32, data: *const u8, cb: u32) -> i32;
     fn RegDeleteValueW(key: isize, name: *const u16) -> i32;
     fn RegCloseKey(key: isize) -> i32;
+    fn OpenProcessToken(process: isize, access: u32, token: *mut isize) -> i32;
+    fn GetTokenInformation(token: isize, class: u32, info: *mut c_void, len: u32, ret_len: *mut u32) -> i32;
 }
 
 #[repr(C)]
@@ -382,6 +388,7 @@ fn acquire_instance_lock() -> bool {
 
 #[link(name = "gdi32")]
 extern "system" {
+    fn GetObjectW(obj: isize, size: i32, buf: *mut c_void) -> i32;
     fn CreateSolidBrush(color: u32) -> isize;
     fn FillRect(hdc: isize, rect: *const Rect, brush: isize) -> i32;
     fn DeleteObject(obj: isize) -> i32;
@@ -906,6 +913,82 @@ fn load_ico(data: &[u8]) -> isize {
     unsafe { CreateIconFromResourceEx(data.as_ptr().add(off), size as u32, 1, 0x0003_0000, 0, 0, 0) }
 }
 
+#[repr(C)]
+#[derive(Default)]
+struct IconInfo {
+    f_icon: i32,
+    x_hotspot: u32,
+    y_hotspot: u32,
+    mask: isize,
+    color: isize,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct BitmapHdr {
+    typ: i32,
+    width: i32,
+    height: i32,
+    width_bytes: i32,
+    planes: u16,
+    bits_pixel: u16,
+    bits: *mut c_void,
+}
+
+/// このプロセスが管理者権限で動いているか (TokenElevation)
+fn is_elevated() -> bool {
+    unsafe {
+        let mut token: isize = 0;
+        // TOKEN_QUERY = 0x0008, TokenElevation = 20
+        if OpenProcessToken(GetCurrentProcess(), 0x0008, &mut token) == 0 {
+            return false;
+        }
+        let mut elev: u32 = 0;
+        let mut ret: u32 = 0;
+        let ok = GetTokenInformation(
+            token,
+            20,
+            &mut elev as *mut u32 as *mut c_void,
+            4,
+            &mut ret,
+        );
+        CloseHandle(token);
+        ok != 0 && elev != 0
+    }
+}
+
+/// アイコンの右下に UAC シールドを重ねた複製を作る (管理者で起動中用)
+fn add_shield_badge(icon: isize) -> isize {
+    if icon == 0 {
+        return icon;
+    }
+    unsafe {
+        let mut ii = IconInfo::default();
+        if GetIconInfo(icon, &mut ii) == 0 {
+            return icon;
+        }
+        let mut bm = BitmapHdr::default();
+        GetObjectW(ii.color, std::mem::size_of::<BitmapHdr>() as i32, &mut bm as *mut BitmapHdr as *mut c_void);
+        let (w, h) = (bm.width, bm.height);
+        let dc = CreateCompatibleDC(0);
+        let old = SelectObject(dc, ii.color);
+        let shield = LoadIconW(0, 32518); // IDI_SHIELD
+        let sz = (w / 2).max(8);
+        // DI_NORMAL = 0x0003
+        DrawIconEx(dc, w - sz, h - sz, shield, sz, sz, 0, 0, 0x0003);
+        SelectObject(dc, old);
+        DeleteDC(dc);
+        let out = CreateIconIndirect(&ii);
+        DeleteObject(ii.color);
+        DeleteObject(ii.mask);
+        if out != 0 {
+            out
+        } else {
+            icon
+        }
+    }
+}
+
 /// 現在のモードに合ったトレイアイコンのハンドル。
 fn tray_icon_handle() -> isize {
     unsafe {
@@ -1006,7 +1089,12 @@ fn kb_rect() -> Rect {
 // ---------- トレイアイコン ----------
 fn tray_data(hwnd: Hwnd) -> NotifyIconDataW {
     let mut tip = [0u16; 128];
-    for (i, c) in "TouchCursor".encode_utf16().enumerate() {
+    let label = if is_elevated() {
+        "TouchCursor（管理者）"
+    } else {
+        "TouchCursor"
+    };
+    for (i, c) in label.encode_utf16().enumerate() {
         tip[i] = c;
     }
     NotifyIconDataW {
@@ -1673,6 +1761,7 @@ const IDC_SAVE: usize = 2005;
 const IDC_SHORTCUT: usize = 2006;
 const IDC_TASKBAR_SETTINGS: usize = 2007;
 const IDC_CALIB_SAVE: usize = 3001;
+const IDC_RESTART: usize = 2008;
 const WM_COMMAND: u32 = 0x0111;
 const WM_SETFONT: u32 = 0x0030;
 const BM_GETCHECK: u32 = 0x00F0;
@@ -1787,6 +1876,7 @@ fn open_settings(_main: Hwnd) {
         let chk_startpad = make_control(hwnd, "BUTTON", "アプリ起動時にパッドを有効にする", BS_AUTOCHECKBOX, sc(16), sc(136), sc(460), sc(24), IDC_STARTPAD);
         make_control(hwnd, "BUTTON", "デスクトップにショートカットを作成", 0, sc(16), sc(168), sc(300), sc(30), IDC_SHORTCUT);
         make_control(hwnd, "BUTTON", "Windows のタスクバー設定を開く", 0, sc(16), sc(206), sc(300), sc(30), IDC_TASKBAR_SETTINGS);
+        make_control(hwnd, "BUTTON", "再起動", 0, sc(228), sc(238), sc(136), sc(32), IDC_RESTART);
         make_control(hwnd, "BUTTON", "保存して閉じる", 0, sc(372), sc(238), sc(128), sc(32), IDC_SAVE);
         let st = state();
         set_check(chk_autostart, st.autostart != Autostart::Off);
@@ -1841,6 +1931,20 @@ unsafe extern "system" fn settings_wndproc(hwnd: Hwnd, msg: u32, w: usize, l: is
     match msg {
         WM_COMMAND => {
             let id = w & 0xFFFF;
+            if id == IDC_RESTART {
+                // 自分を起動し直して終了する (設定の反映確認用)。
+                // アップデート時の引き継ぎと同じ手順
+                let exe = exe_path_string();
+                unsafe {
+                    if MUTEX_HANDLE != 0 {
+                        CloseHandle(MUTEX_HANDLE);
+                        MUTEX_HANDLE = 0;
+                    }
+                }
+                let _ = std::process::Command::new(exe).spawn();
+                unsafe { PostQuitMessage(0) };
+                return 0;
+            }
             if id == IDC_TASKBAR_SETTINGS {
                 // Windows 設定の「個人用設定 → タスク バー」を直接開く
                 let uri = wide("ms-settings:taskbar");
@@ -2484,6 +2588,17 @@ fn main() {
             }
             if st.icon_upd == 0 {
                 st.icon_upd = st.icon_on;
+            }
+            // 管理者で起動しているときは、アイコン右下にシールドの
+            // バッジを付けて見分けられるようにする (同じハンドルは1回だけ)
+            if is_elevated() {
+                st.icon_on = add_shield_badge(st.icon_on);
+                if st.icon_off != st.icon_on {
+                    st.icon_off = add_shield_badge(st.icon_off);
+                }
+                if st.icon_upd != st.icon_on && st.icon_upd != st.icon_off {
+                    st.icon_upd = add_shield_badge(st.icon_upd);
+                }
             }
         }
         load_settings();
