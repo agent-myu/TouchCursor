@@ -906,6 +906,16 @@ fn work_area() -> Rect {
     rc
 }
 
+/// 画面全体の矩形
+fn screen_rect() -> Rect {
+    Rect {
+        left: 0,
+        top: 0,
+        right: unsafe { GetSystemMetrics(0) },
+        bottom: unsafe { GetSystemMetrics(1) },
+    }
+}
+
 /// 0xRRGGBB と COLORREF (0x00BBGGRR) の相互変換 (R と B を入れ替える)
 fn swap_rb(c: u32) -> u32 {
     ((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF)
@@ -934,10 +944,10 @@ fn hint_font_height() -> i32 {
     ((16.0 * dpi as f32 / 96.0).round() as i32).max(12)
 }
 
-fn measure_hint_text(text: &str, fh: i32) -> i32 {
+fn measure_hint_text(text: &str, fh: i32, weight: i32) -> i32 {
     unsafe {
         let dc = CreateCompatibleDC(0);
-        let font = CreateFontW(-fh, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 3, 0, wide("Yu Gothic UI").as_ptr());
+        let font = CreateFontW(-fh, 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 3, 0, wide("Yu Gothic UI").as_ptr());
         let old = SelectObject(dc, font);
         let w = wide(text);
         let mut sz = TextSize::default();
@@ -949,12 +959,12 @@ fn measure_hint_text(text: &str, fh: i32) -> i32 {
     }
 }
 
-/// 説明文の表示枠 (作業領域に対する比率で配置。fx が負なら中央)
+/// 説明文の表示枠 (画面全体に対する比率で配置。fx が負なら中央)
 fn hint_box() -> Rect {
     let st = state();
-    let wa = work_area();
+    let wa = screen_rect();
     let fh = hint_font_height();
-    let bw = measure_hint_text(&st.hint_text, fh) + fh * 2;
+    let bw = measure_hint_text(&st.hint_text, fh, 400) + fh * 2;
     let bh = fh * 2;
     let (waw, wah) = (wa.right - wa.left, wa.bottom - wa.top);
     let mut left = if st.hint_fx < 0.0 {
@@ -1428,8 +1438,10 @@ fn edit_pointer(hwnd: Hwnd, msg: u32, id: u32, x: f32, y: f32, now: u64) {
                 st.kb_fx = ((nl - wa.left as f32) / waw).clamp(0.0, 1.0);
                 st.kb_fy = ((nt - wa.top as f32) / wah).clamp(0.0, 1.0);
             } else {
-                st.hint_fx = ((nl - wa.left as f32) / waw).clamp(0.0, 1.0);
-                st.hint_fy = ((nt - wa.top as f32) / wah).clamp(0.0, 1.0);
+                // 説明文の基準は画面全体
+                let sr = screen_rect();
+                st.hint_fx = ((nl - sr.left as f32) / (sr.right - sr.left) as f32).clamp(0.0, 1.0);
+                st.hint_fy = ((nt - sr.top as f32) / (sr.bottom - sr.top) as f32).clamp(0.0, 1.0);
             }
             if now - st.edit_last_render >= 16 {
                 st.edit_last_render = now;
@@ -1768,14 +1780,24 @@ fn render_overlay(hwnd: Hwnd) {
                 FrameRect(mem_dc, &hb, brush);
             }
             DeleteObject(brush);
-            SetBkMode(mem_dc, TRANSPARENT_BK);
-            SetTextColor(mem_dc, swap_rb(state().hint_color));
-            let fh = hint_font_height();
-            let font = CreateFontW(-fh, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 3, 0, wide("Yu Gothic UI").as_ptr());
-            let old_font = SelectObject(mem_dc, font);
-            let text = wide("レイアウト編集中: ボタンと説明文をドラッグで移動、何もない所をタップで完了");
+            // 案内は薄い文字だと背景に埋もれるので、不透明な帯+白太字で出す
+            let gtext = "レイアウト編集中: ボタンと説明文をドラッグで移動、何もない所をタップで完了";
+            let fh = (hint_font_height() as f32 * 1.4).round() as i32;
+            let bw = measure_hint_text(gtext, fh, 600) + fh * 2;
+            let bh = fh * 2;
             let wa = work_area();
-            let mut trc = Rect { left: wa.left, top: wa.top + fh / 2, right: wa.right, bottom: wa.top + fh * 3 };
+            let bx = wa.left + (wa.right - wa.left - bw) / 2;
+            let by = wa.top + fh / 2;
+            let plate = CreateSolidBrush(0x00202020);
+            let prc = Rect { left: bx, top: by, right: bx + bw, bottom: by + bh };
+            FillRect(mem_dc, &prc, plate);
+            DeleteObject(plate);
+            SetBkMode(mem_dc, TRANSPARENT_BK);
+            SetTextColor(mem_dc, 0x00FF_FFFF);
+            let font = CreateFontW(-fh, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 3, 0, wide("Yu Gothic UI").as_ptr());
+            let old_font = SelectObject(mem_dc, font);
+            let text = wide(gtext);
+            let mut trc = prc;
             DrawTextW(mem_dc, text.as_ptr(), (text.len() - 1) as i32, &mut trc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             SelectObject(mem_dc, old_font);
             DeleteObject(font);
