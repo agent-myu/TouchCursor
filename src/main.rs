@@ -1932,12 +1932,9 @@ fn settings_save(hwnd: Hwnd) {
         }
         return;
     }
-    // ショートカットはチェックに合わせて作る/消す
-    let lnk = shortcut_path();
-    if want_shortcut && !lnk.exists() {
+    // ショートカットはチェックありで無ければ作るだけ (消すことはしない)
+    if want_shortcut && !shortcut_path().exists() {
         create_desktop_shortcut();
-    } else if !want_shortcut && lnk.exists() {
-        let _ = std::fs::remove_file(&lnk);
     }
     let st = state();
     st.autostart = target;
