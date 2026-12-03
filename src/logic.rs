@@ -16,7 +16,7 @@ pub enum Autostart {
 }
 
 /// 設定一式。ini のキーと 1:1 に対応する。
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     /// 仲裁ウィンドウ (ダブルタップ間隔 = クリックの保留時間)
     pub arb_window_ms: u64,
@@ -32,7 +32,24 @@ pub struct Settings {
     pub start_pad: bool,
     /// デスクトップにショートカットを置くか
     pub shortcut: bool,
+    /// 仮想キーボードボタンを表示するか
+    pub kb_show: bool,
+    /// 説明文を表示するか
+    pub hint_show: bool,
+    /// 説明文の文言
+    pub hint_text: String,
+    /// 説明文の色 (0xRRGGBB)
+    pub hint_color: u32,
+    /// キーボードボタンの位置 (作業領域に対する左上の比率)
+    pub kb_fx: f32,
+    pub kb_fy: f32,
+    /// 説明文の位置 (作業領域に対する左上の比率。fx が負なら中央)
+    pub hint_fx: f32,
+    pub hint_fy: f32,
 }
+
+/// 説明文の既定文言
+pub const DEFAULT_HINT_TEXT: &str = "タップ=クリック / 長押し=右クリック";
 
 impl Default for Settings {
     fn default() -> Self {
@@ -44,6 +61,14 @@ impl Default for Settings {
             autostart: Autostart::Off,
             start_pad: false,
             shortcut: true,
+            kb_show: true,
+            hint_show: true,
+            hint_text: DEFAULT_HINT_TEXT.to_string(),
+            hint_color: 0x00B0B0B0,
+            kb_fx: 0.97,
+            kb_fy: 0.93,
+            hint_fx: -1.0,
+            hint_fy: 1.0,
         }
     }
 }
@@ -99,6 +124,38 @@ pub fn parse_settings(text: &str) -> Settings {
             "shortcut" => {
                 s.shortcut = val == "1";
             }
+            "kb_show" => {
+                s.kb_show = val == "1";
+            }
+            "hint_show" => {
+                s.hint_show = val == "1";
+            }
+            "hint_text" => {
+                if !val.is_empty() {
+                    s.hint_text = val.to_string();
+                }
+            }
+            "hint_color" => {
+                if let Ok(v) = u32::from_str_radix(val, 16) {
+                    s.hint_color = v & 0x00FF_FFFF;
+                }
+            }
+            "kb_pos" => {
+                if let Some((a, b)) = val.split_once(',') {
+                    if let (Ok(x), Ok(y)) = (a.parse(), b.parse()) {
+                        s.kb_fx = x;
+                        s.kb_fy = y;
+                    }
+                }
+            }
+            "hint_pos" => {
+                if let Some((a, b)) = val.split_once(',') {
+                    if let (Ok(x), Ok(y)) = (a.parse(), b.parse()) {
+                        s.hint_fx = x;
+                        s.hint_fy = y;
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -114,14 +171,22 @@ pub fn settings_to_string(s: &Settings) -> String {
         Autostart::Admin => "admin",
     };
     format!(
-        "arb_window_ms={}\nlongpress_ms={}\ngain={:.2}\ntap_max_move_px={:.0}\nautostart={}\nstart_pad={}\nshortcut={}\n",
+        "arb_window_ms={}\nlongpress_ms={}\ngain={:.2}\ntap_max_move_px={:.0}\nautostart={}\nstart_pad={}\nshortcut={}\nkb_show={}\nhint_show={}\nhint_text={}\nhint_color={:06X}\nkb_pos={:.3},{:.3}\nhint_pos={:.3},{:.3}\n",
         s.arb_window_ms,
         s.longpress_ms,
         s.gain,
         s.tap_max_move_px,
         autostart,
         if s.start_pad { 1 } else { 0 },
-        if s.shortcut { 1 } else { 0 }
+        if s.shortcut { 1 } else { 0 },
+        if s.kb_show { 1 } else { 0 },
+        if s.hint_show { 1 } else { 0 },
+        s.hint_text.replace(['\n', '\r'], " "),
+        s.hint_color,
+        s.kb_fx,
+        s.kb_fy,
+        s.hint_fx,
+        s.hint_fy
     )
 }
 
@@ -219,6 +284,14 @@ mod tests {
             autostart: Autostart::Admin,
             start_pad: true,
             shortcut: false,
+            kb_show: false,
+            hint_show: false,
+            hint_text: "テスト文言".to_string(),
+            hint_color: 0x00112233,
+            kb_fx: 0.5,
+            kb_fy: 0.25,
+            hint_fx: 0.1,
+            hint_fy: 0.9,
         };
         assert_eq!(parse_settings(&settings_to_string(&s)), s);
     }

@@ -258,6 +258,10 @@ extern "system" {
     fn GetSystemMetrics(index: i32) -> i32;
     fn GetDpiForSystem() -> u32;
     fn GetSysColor(index: i32) -> u32;
+    fn SystemParametersInfoW(action: u32, ui_param: u32, pv: *mut c_void, win_ini: u32) -> i32;
+    fn SetWindowTextW(hwnd: Hwnd, text: *const u16) -> i32;
+    fn GetWindowTextW(hwnd: Hwnd, text: *mut u16, max: i32) -> i32;
+    fn FrameRect(hdc: isize, rect: *const Rect, brush: isize) -> i32;
     fn GetPointerInfo(pointer_id: u32, info: *mut PointerInfo) -> i32;
     fn SendInput(count: u32, inputs: *const Input, size: i32) -> u32;
     fn LoadCursorW(instance: Hinstance, name: usize) -> isize;
@@ -389,6 +393,8 @@ fn acquire_instance_lock() -> bool {
 #[link(name = "gdi32")]
 extern "system" {
     fn GetObjectW(obj: isize, size: i32, buf: *mut c_void) -> i32;
+    fn SetBkColor(hdc: isize, color: u32) -> u32;
+    fn GetTextExtentPoint32W(hdc: isize, text: *const u16, len: i32, size: *mut TextSize) -> i32;
     fn CreateSolidBrush(color: u32) -> isize;
     fn FillRect(hdc: isize, rect: *const Rect, brush: isize) -> i32;
     fn DeleteObject(obj: isize) -> i32;
@@ -455,6 +461,14 @@ fn load_settings() {
     st.autostart = s.autostart;
     st.start_pad = s.start_pad;
     st.shortcut = s.shortcut;
+    st.kb_show = s.kb_show;
+    st.hint_show = s.hint_show;
+    st.hint_text = s.hint_text.clone();
+    st.hint_color = s.hint_color;
+    st.kb_fx = s.kb_fx;
+    st.kb_fy = s.kb_fy;
+    st.hint_fx = s.hint_fx;
+    st.hint_fy = s.hint_fy;
 }
 
 fn save_settings() {
@@ -467,6 +481,14 @@ fn save_settings() {
         autostart: st.autostart,
         start_pad: st.start_pad,
         shortcut: st.shortcut,
+        kb_show: st.kb_show,
+        hint_show: st.hint_show,
+        hint_text: st.hint_text.clone(),
+        hint_color: st.hint_color,
+        kb_fx: st.kb_fx,
+        kb_fy: st.kb_fy,
+        hint_fx: st.hint_fx,
+        hint_fy: st.hint_fy,
     };
     let _ = std::fs::write(settings_path(), touch_cursor::logic::settings_to_string(&s));
 }
@@ -800,6 +822,20 @@ struct State {
     autostart: touch_cursor::logic::Autostart, // 自動起動の登録先 (設定)
     start_pad: bool,   // アプリ起動時にパッドを有効にするか (設定)
     shortcut: bool,    // デスクトップにショートカットを置くか (設定)
+    kb_show: bool,     // 仮想キーボードボタンを表示するか (設定)
+    hint_show: bool,   // 説明文を表示するか (設定)
+    hint_text: String, // 説明文の文言 (設定)
+    hint_color: u32,   // 説明文の色 0xRRGGBB (設定)
+    kb_fx: f32,        // キーボードボタンの位置 (作業領域比)
+    kb_fy: f32,
+    hint_fx: f32,      // 説明文の位置 (作業領域比、負なら中央)
+    hint_fy: f32,
+    edit_layout: bool, // レイアウト編集中か
+    edit_drag: u8,     // 編集中に掴んでいる要素 (0 なし, 1 ボタン, 2 説明文)
+    edit_id: u32,
+    edit_grab_dx: f32,
+    edit_grab_dy: f32,
+    edit_last_render: u64,
     deadzone: bool,    // 2回目タッチの微小移動を無視している間
 
     dragging: bool,    // 左ボタンを押下中 (D&D)
@@ -855,13 +891,85 @@ fn on_hole_timer(hwnd: Hwnd) {
 }
 
 /// ボタンエリア (画面右下)。オーバーレイ内蔵。
+/// 作業領域 (タスクバーを除いた使える範囲)
+fn work_area() -> Rect {
+    let mut rc = Rect::default();
+    unsafe { SystemParametersInfoW(0x0030, 0, &mut rc as *mut Rect as *mut c_void, 0) };
+    if rc.right <= rc.left || rc.bottom <= rc.top {
+        rc = Rect {
+            left: 0,
+            top: 0,
+            right: unsafe { GetSystemMetrics(0) },
+            bottom: unsafe { GetSystemMetrics(1) },
+        };
+    }
+    rc
+}
+
+/// 0xRRGGBB と COLORREF (0x00BBGGRR) の相互変換 (R と B を入れ替える)
+fn swap_rb(c: u32) -> u32 {
+    ((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF)
+}
+
 fn btn_rect() -> Rect {
-    let (sw, sh) = unsafe { (GetSystemMetrics(0), GetSystemMetrics(1)) };
+    // 位置は作業領域に対する比率で持ち、画面内に収まるよう丸める
+    let st = state();
+    let wa = work_area();
+    let (waw, wah) = (wa.right - wa.left, wa.bottom - wa.top);
+    let mut left = wa.left + (st.kb_fx * waw as f32).round() as i32;
+    let mut top = wa.top + (st.kb_fy * wah as f32).round() as i32;
+    left = left.clamp(wa.left, wa.right - BTN_SIZE);
+    top = top.clamp(wa.top, wa.bottom - BTN_SIZE);
     Rect {
-        left: sw - BTN_SIZE - 12,
-        top: sh - BTN_SIZE - 60,
-        right: sw - 12,
-        bottom: sh - 60,
+        left,
+        top,
+        right: left + BTN_SIZE,
+        bottom: top + BTN_SIZE,
+    }
+}
+
+/// 説明文のフォントの高さ (DPI 連動)
+fn hint_font_height() -> i32 {
+    let dpi = unsafe { GetDpiForSystem() };
+    ((16.0 * dpi as f32 / 96.0).round() as i32).max(12)
+}
+
+fn measure_hint_text(text: &str, fh: i32) -> i32 {
+    unsafe {
+        let dc = CreateCompatibleDC(0);
+        let font = CreateFontW(-fh, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 3, 0, wide("Yu Gothic UI").as_ptr());
+        let old = SelectObject(dc, font);
+        let w = wide(text);
+        let mut sz = TextSize::default();
+        GetTextExtentPoint32W(dc, w.as_ptr(), (w.len() - 1) as i32, &mut sz);
+        SelectObject(dc, old);
+        DeleteObject(font);
+        DeleteDC(dc);
+        sz.cx
+    }
+}
+
+/// 説明文の表示枠 (作業領域に対する比率で配置。fx が負なら中央)
+fn hint_box() -> Rect {
+    let st = state();
+    let wa = work_area();
+    let fh = hint_font_height();
+    let bw = measure_hint_text(&st.hint_text, fh) + fh * 2;
+    let bh = fh * 2;
+    let (waw, wah) = (wa.right - wa.left, wa.bottom - wa.top);
+    let mut left = if st.hint_fx < 0.0 {
+        wa.left + (waw - bw) / 2
+    } else {
+        wa.left + (st.hint_fx * waw as f32).round() as i32
+    };
+    let mut top = wa.top + (st.hint_fy * wah as f32).round() as i32;
+    left = left.clamp(wa.left, (wa.right - bw).max(wa.left));
+    top = top.clamp(wa.top, (wa.bottom - bh).max(wa.top));
+    Rect {
+        left,
+        top,
+        right: left + bw,
+        bottom: top + bh,
     }
 }
 
@@ -941,6 +1049,33 @@ fn load_ico(data: &[u8]) -> isize {
     let Some((_, off, size)) = best else { return 0 };
     unsafe { CreateIconFromResourceEx(data.as_ptr().add(off), size as u32, 1, 0x0003_0000, 0, 0, 0) }
 }
+
+#[repr(C)]
+#[derive(Default)]
+struct TextSize {
+    cx: i32,
+    cy: i32,
+}
+
+#[repr(C)]
+struct ChooseColorW {
+    size: u32,
+    owner: Hwnd,
+    instance: isize,
+    rgb_result: u32,
+    custom_colors: *mut u32,
+    flags: u32,
+    custom_data: isize,
+    hook: isize,
+    template_name: *const u16,
+}
+
+#[link(name = "comdlg32")]
+extern "system" {
+    fn ChooseColorW(cc: *mut ChooseColorW) -> i32;
+}
+
+static mut CUSTOM_COLORS: [u32; 16] = [0; 16];
 
 #[repr(C)]
 #[derive(Default)]
@@ -1238,6 +1373,10 @@ fn on_pointer(hwnd: Hwnd, msg: u32, w: usize) {
     let x = info.pt_pixel.x as f32;
     let y = info.pt_pixel.y as f32;
     let now = unsafe { GetTickCount64() };
+    if state().edit_layout {
+        edit_pointer(hwnd, msg, pointer_id, x, y, now);
+        return;
+    }
     match msg {
         WM_POINTERDOWN => contact_down(hwnd, pointer_id, x, y, now),
         WM_POINTERUPDATE => contact_move(hwnd, pointer_id, x, y),
@@ -1246,8 +1385,70 @@ fn on_pointer(hwnd: Hwnd, msg: u32, w: usize) {
     }
 }
 
+/// レイアウト編集中のポインタ処理: 要素のドラッグと、空き地タップでの終了だけ
+fn edit_pointer(hwnd: Hwnd, msg: u32, id: u32, x: f32, y: f32, now: u64) {
+    let st = state();
+    let wa = work_area();
+    let (waw, wah) = ((wa.right - wa.left) as f32, (wa.bottom - wa.top) as f32);
+    match msg {
+        WM_POINTERDOWN => {
+            let (px, py) = (x as i32, y as i32);
+            if st.kb_show {
+                let r = kb_rect();
+                if px >= r.left && px < r.right && py >= r.top && py < r.bottom {
+                    st.edit_drag = 1;
+                    st.edit_id = id;
+                    st.edit_grab_dx = x - r.left as f32;
+                    st.edit_grab_dy = y - r.top as f32;
+                    return;
+                }
+            }
+            if st.hint_show {
+                let r = hint_box();
+                if px >= r.left && px < r.right && py >= r.top && py < r.bottom {
+                    st.edit_drag = 2;
+                    st.edit_id = id;
+                    st.edit_grab_dx = x - r.left as f32;
+                    st.edit_grab_dy = y - r.top as f32;
+                    return;
+                }
+            }
+            // 何もない所 → 編集を終える
+            st.edit_layout = false;
+            save_settings();
+            render_overlay(hwnd);
+        }
+        WM_POINTERUPDATE => {
+            if st.edit_drag == 0 || id != st.edit_id {
+                return;
+            }
+            let nl = x - st.edit_grab_dx;
+            let nt = y - st.edit_grab_dy;
+            if st.edit_drag == 1 {
+                st.kb_fx = ((nl - wa.left as f32) / waw).clamp(0.0, 1.0);
+                st.kb_fy = ((nt - wa.top as f32) / wah).clamp(0.0, 1.0);
+            } else {
+                st.hint_fx = ((nl - wa.left as f32) / waw).clamp(0.0, 1.0);
+                st.hint_fy = ((nt - wa.top as f32) / wah).clamp(0.0, 1.0);
+            }
+            if now - st.edit_last_render >= 16 {
+                st.edit_last_render = now;
+                render_overlay(hwnd);
+            }
+        }
+        WM_POINTERUP => {
+            if st.edit_drag != 0 && id == st.edit_id {
+                st.edit_drag = 0;
+                save_settings();
+                render_overlay(hwnd);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn contact_down(hwnd: Hwnd, id: u32, x: f32, y: f32, now: u64) {
-    if state().mode == Mode::Pad {
+    if state().mode == Mode::Pad && state().kb_show {
         // キーボードボタン: 仮想キーボードを開いてパッドを隠す
         // (パッドが出たままだとキーへのタッチも横取りしてしまうため)
         let kr = kb_rect();
@@ -1522,19 +1723,23 @@ fn render_overlay(hwnd: Hwnd) {
         let smoke = (a << 24) | (ch << 16) | (ch << 8) | ch;
         px.fill(smoke);
 
-        // ヒント (下端中央)
-        SetBkMode(mem_dc, TRANSPARENT_BK);
-        SetTextColor(mem_dc, 0x00B0B0B0);
-        let font = CreateFontW(16, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 3, 0, wide("Segoe UI").as_ptr());
-        let old_font = SelectObject(mem_dc, font);
-        let text = wide("タップ=クリック / 長押し=右クリック / 右下: キーボードボタン");
-        let mut trc = Rect { left: 0, top: sh - 44, right: sw, bottom: sh - 8 };
-        DrawTextW(mem_dc, text.as_ptr(), (text.len() - 1) as i32, &mut trc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        SelectObject(mem_dc, old_font);
-        DeleteObject(font);
+        // ヒント (位置・文言・色は設定で変更できる)
+        if state().hint_show {
+            SetBkMode(mem_dc, TRANSPARENT_BK);
+            SetTextColor(mem_dc, swap_rb(state().hint_color));
+            let fh = hint_font_height();
+            let font = CreateFontW(-fh, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 3, 0, wide("Yu Gothic UI").as_ptr());
+            let old_font = SelectObject(mem_dc, font);
+            let text = wide(&state().hint_text);
+            let mut trc = hint_box();
+            DrawTextW(mem_dc, text.as_ptr(), (text.len() - 1) as i32, &mut trc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            SelectObject(mem_dc, old_font);
+            DeleteObject(font);
+        }
 
-        // キーボードボタン (右下): 濃いグレー地にキーの絵
+        // キーボードボタン: 濃いグレー地にキーの絵
         let kr = kb_rect();
+        if state().kb_show {
         let kgray = CreateSolidBrush(0x00404040);
         FillRect(mem_dc, &kr, kgray);
         DeleteObject(kgray);
@@ -1550,6 +1755,31 @@ fn render_overlay(hwnd: Hwnd) {
         let space = Rect { left: kr.left + 16, top: kr.top + 40, right: kr.right - 16, bottom: kr.top + 48 };
         FillRect(mem_dc, &space, kwhite);
         DeleteObject(kwhite);
+        }
+
+        // レイアウト編集中は、要素に枠を付けて案内を出す
+        if state().edit_layout {
+            let brush = CreateSolidBrush(swap_rb(state().hint_color));
+            if state().kb_show {
+                FrameRect(mem_dc, &kr, brush);
+            }
+            if state().hint_show {
+                let hb = hint_box();
+                FrameRect(mem_dc, &hb, brush);
+            }
+            DeleteObject(brush);
+            SetBkMode(mem_dc, TRANSPARENT_BK);
+            SetTextColor(mem_dc, swap_rb(state().hint_color));
+            let fh = hint_font_height();
+            let font = CreateFontW(-fh, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 3, 0, wide("Yu Gothic UI").as_ptr());
+            let old_font = SelectObject(mem_dc, font);
+            let text = wide("レイアウト編集中: ボタンと説明文をドラッグで移動、何もない所をタップで完了");
+            let wa = work_area();
+            let mut trc = Rect { left: wa.left, top: wa.top + fh / 2, right: wa.right, bottom: wa.top + fh * 3 };
+            DrawTextW(mem_dc, text.as_ptr(), (text.len() - 1) as i32, &mut trc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            SelectObject(mem_dc, old_font);
+            DeleteObject(font);
+        }
 
         // α修正: GDI が描いたピクセルはα=0になっているので不透明に直す
         // (スモーク部分は SMOKE_ALPHA で埋めてあるので対象外)
@@ -1797,6 +2027,13 @@ const IDC_TASKBAR_SETTINGS: usize = 2007;
 const IDC_CALIB_SAVE: usize = 3001;
 const IDC_CLOSE_BTN: usize = 2009;
 const IDC_SHORTCUT_CHK: usize = 2011;
+const IDC_LAYOUT_EDIT: usize = 2012;
+const IDC_KB_SHOW: usize = 2013;
+const IDC_HINT_SHOW: usize = 2014;
+const IDC_HINT_TEXT: usize = 2015;
+const IDC_COLOR_BTN: usize = 2016;
+const IDC_COLOR_SWATCH: usize = 2017;
+const WM_CTLCOLORSTATIC: u32 = 0x0138;
 const WM_COMMAND: u32 = 0x0111;
 const WM_SETFONT: u32 = 0x0030;
 const BM_GETCHECK: u32 = 0x00F0;
@@ -1811,6 +2048,12 @@ static mut SETTINGS_HWND: Hwnd = 0;
 
 struct SettingsUi {
     chk_shortcut: Hwnd,
+    chk_kb_show: Hwnd,
+    chk_hint_show: Hwnd,
+    edit_text: Hwnd,
+    swatch: Hwnd,
+    color_rgb: u32,
+    color_brush: isize,
     chk_autostart: Hwnd,
     radio_user: Hwnd,
     radio_admin: Hwnd,
@@ -1818,6 +2061,7 @@ struct SettingsUi {
     font: isize,
 }
 static mut SETTINGS_UI: Option<SettingsUi> = None;
+static mut SETTINGS_MAIN: Hwnd = 0;
 /// 設定ウィンドウ用に DPI スケールして作ったフォント (make_control が使う)
 static mut UI_FONT: isize = 0;
 
@@ -1857,7 +2101,7 @@ fn get_check(hwnd: Hwnd) -> bool {
     unsafe { SendMessageW(hwnd, BM_GETCHECK, 0, 0) == 1 }
 }
 
-fn open_settings(_main: Hwnd) {
+fn open_settings(main: Hwnd) {
     use touch_cursor::logic::Autostart;
     unsafe {
         if SETTINGS_HWND != 0 {
@@ -1884,7 +2128,7 @@ fn open_settings(_main: Hwnd) {
         // 窓・部品・フォントを丸ごと拡大する
         let dpi_scale = GetDpiForSystem() as f32 / 96.0;
         let sc = |v: i32| (v as f32 * dpi_scale).round() as i32;
-        let (w, h) = (sc(520), sc(316));
+        let (w, h) = (sc(520), sc(470));
         let title = wide("TouchCursor 設定");
         let hwnd = CreateWindowExW(
             0,
@@ -1904,16 +2148,25 @@ fn open_settings(_main: Hwnd) {
             return;
         }
         SETTINGS_HWND = hwnd;
+        SETTINGS_MAIN = main;
         UI_FONT = CreateFontW(-sc(12), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 0, 0, wide("Yu Gothic UI").as_ptr());
         let chk_shortcut = make_control(hwnd, "BUTTON", "デスクトップにショートカットを作成する", BS_AUTOCHECKBOX, sc(16), sc(14), sc(460), sc(24), IDC_SHORTCUT_CHK);
         let chk_autostart = make_control(hwnd, "BUTTON", "Windows の起動時に自動で立ち上げる", BS_AUTOCHECKBOX, sc(16), sc(46), sc(460), sc(24), IDC_AUTOSTART);
         let radio_user = make_control(hwnd, "BUTTON", "ユーザー権限で起動する", BS_AUTORADIOBUTTON | WS_GROUP, sc(36), sc(76), sc(440), sc(24), IDC_SCOPE_USER);
         let radio_admin = make_control(hwnd, "BUTTON", "管理者権限で起動する", BS_AUTORADIOBUTTON, sc(36), sc(104), sc(440), sc(24), IDC_SCOPE_ADMIN);
         make_control(hwnd, "STATIC", "管理者権限はタスクスケジューラへの登録です（登録・解除のときに UAC が出ます）", 0, sc(36), sc(132), sc(460), sc(18), 0);
-        let chk_startpad = make_control(hwnd, "BUTTON", "アプリ起動時にパッドを有効にする", BS_AUTOCHECKBOX, sc(16), sc(168), sc(460), sc(24), IDC_STARTPAD);
-        make_control(hwnd, "BUTTON", "Windows のタスクバー設定を開く", 0, sc(16), sc(200), sc(300), sc(30), IDC_TASKBAR_SETTINGS);
-        make_control(hwnd, "BUTTON", "保存", 0, sc(332), sc(238), sc(80), sc(32), IDC_SAVE);
-        make_control(hwnd, "BUTTON", "閉じる", 0, sc(420), sc(238), sc(80), sc(32), IDC_CLOSE_BTN);
+        let chk_startpad = make_control(hwnd, "BUTTON", "アプリ起動時にパッドを有効にする", BS_AUTOCHECKBOX, sc(16), sc(162), sc(460), sc(24), IDC_STARTPAD);
+        make_control(hwnd, "BUTTON", "Windows のタスクバー設定を開く", 0, sc(16), sc(192), sc(300), sc(30), IDC_TASKBAR_SETTINGS);
+        make_control(hwnd, "STATIC", "パッドの表示", 0, sc(16), sc(236), sc(460), sc(18), 0);
+        let chk_kb_show = make_control(hwnd, "BUTTON", "キーボードボタンを表示する", BS_AUTOCHECKBOX, sc(16), sc(260), sc(230), sc(24), IDC_KB_SHOW);
+        let chk_hint_show = make_control(hwnd, "BUTTON", "説明文を表示する", BS_AUTOCHECKBOX, sc(256), sc(260), sc(244), sc(24), IDC_HINT_SHOW);
+        make_control(hwnd, "STATIC", "文言", 0, sc(16), sc(296), sc(44), sc(22), 0);
+        let edit_text = make_control(hwnd, "EDIT", "", 0x0080_0000 | 0x0000_0080, sc(64), sc(292), sc(436), sc(26), IDC_HINT_TEXT);
+        make_control(hwnd, "BUTTON", "文字の色", 0, sc(16), sc(328), sc(120), sc(28), IDC_COLOR_BTN);
+        let swatch = make_control(hwnd, "STATIC", "", 0, sc(144), sc(328), sc(40), sc(28), IDC_COLOR_SWATCH);
+        make_control(hwnd, "BUTTON", "レイアウトを編集", 0, sc(300), sc(328), sc(200), sc(28), IDC_LAYOUT_EDIT);
+        make_control(hwnd, "BUTTON", "保存", 0, sc(332), sc(368), sc(80), sc(32), IDC_SAVE);
+        make_control(hwnd, "BUTTON", "閉じる", 0, sc(420), sc(368), sc(80), sc(32), IDC_CLOSE_BTN);
         let st = state();
         set_check(chk_shortcut, shortcut_path().exists());
         set_check(chk_autostart, st.autostart != Autostart::Off);
@@ -1923,8 +2176,18 @@ fn open_settings(_main: Hwnd) {
         let radios_on = st.autostart != Autostart::Off;
         EnableWindow(radio_user, radios_on as i32);
         EnableWindow(radio_admin, radios_on as i32);
+        set_check(chk_kb_show, st.kb_show);
+        set_check(chk_hint_show, st.hint_show);
+        SetWindowTextW(edit_text, wide(&st.hint_text).as_ptr());
+        let color_brush = CreateSolidBrush(swap_rb(st.hint_color));
         SETTINGS_UI = Some(SettingsUi {
             chk_shortcut,
+            chk_kb_show,
+            chk_hint_show,
+            edit_text,
+            swatch,
+            color_rgb: st.hint_color,
+            color_brush,
             chk_autostart,
             radio_user,
             radio_admin,
@@ -1948,6 +2211,20 @@ fn settings_save(hwnd: Hwnd) {
     };
     let start_pad = get_check(ui.chk_startpad);
     let want_shortcut = get_check(ui.chk_shortcut);
+    let kb_show = get_check(ui.chk_kb_show);
+    let hint_show = get_check(ui.chk_hint_show);
+    let hint_color = ui.color_rgb;
+    let mut tbuf = [0u16; 128];
+    let tlen = unsafe { GetWindowTextW(ui.edit_text, tbuf.as_mut_ptr(), 128) };
+    let hint_text = {
+        let t = String::from_utf16_lossy(&tbuf[..tlen.max(0) as usize]);
+        let t = t.trim().to_string();
+        if t.is_empty() {
+            touch_cursor::logic::DEFAULT_HINT_TEXT.to_string()
+        } else {
+            t
+        }
+    };
     let st = state();
     if !apply_autostart(st.autostart, target) {
         let text = wide("自動起動の登録に失敗しました。UAC がキャンセルされた可能性があります。");
@@ -1965,16 +2242,74 @@ fn settings_save(hwnd: Hwnd) {
     st.autostart = target;
     st.start_pad = start_pad;
     st.shortcut = want_shortcut;
+    st.kb_show = kb_show;
+    st.hint_show = hint_show;
+    st.hint_text = hint_text;
+    st.hint_color = hint_color;
     save_settings();
+    // パッド表示中なら見た目へ即反映する
+    if state().mode == Mode::Pad && unsafe { SETTINGS_MAIN } != 0 {
+        render_overlay(unsafe { SETTINGS_MAIN });
+    }
     // 「保存」は適用だけ (閉じるのは「閉じる」ボタンと ×)
 }
 
 unsafe extern "system" fn settings_wndproc(hwnd: Hwnd, msg: u32, w: usize, l: isize) -> Lresult {
     match msg {
+        WM_CTLCOLORSTATIC => {
+            if let Some(ui) = unsafe { SETTINGS_UI.as_ref() } {
+                if l == ui.swatch {
+                    unsafe { SetBkColor(w as isize, swap_rb(ui.color_rgb)) };
+                    return ui.color_brush as Lresult;
+                }
+            }
+            unsafe { DefWindowProcW(hwnd, msg, w, l) }
+        }
         WM_COMMAND => {
             let id = w & 0xFFFF;
             if id == IDC_CLOSE_BTN {
                 unsafe { DestroyWindow(hwnd) };
+                return 0;
+            }
+            if id == IDC_COLOR_BTN {
+                if let Some(ui) = unsafe { SETTINGS_UI.as_mut() } {
+                    let mut cc = ChooseColorW {
+                        size: std::mem::size_of::<ChooseColorW>() as u32,
+                        owner: hwnd,
+                        instance: 0,
+                        rgb_result: swap_rb(ui.color_rgb),
+                        custom_colors: unsafe { CUSTOM_COLORS.as_mut_ptr() },
+                        flags: 0x0000_0001 | 0x0000_0002, // CC_RGBINIT | CC_FULLOPEN
+                        custom_data: 0,
+                        hook: 0,
+                        template_name: std::ptr::null(),
+                    };
+                    if unsafe { ChooseColorW(&mut cc) } != 0 {
+                        ui.color_rgb = swap_rb(cc.rgb_result);
+                        unsafe {
+                            if ui.color_brush != 0 {
+                                DeleteObject(ui.color_brush);
+                            }
+                            ui.color_brush = CreateSolidBrush(cc.rgb_result);
+                            InvalidateRect(ui.swatch, std::ptr::null(), 1);
+                        }
+                    }
+                }
+                return 0;
+            }
+            if id == IDC_LAYOUT_EDIT {
+                // 編集中の項目を反映してから、パッド上でレイアウト編集へ
+                settings_save(hwnd);
+                let main = unsafe { SETTINGS_MAIN };
+                state().edit_layout = true;
+                unsafe { DestroyWindow(hwnd) };
+                if main != 0 {
+                    if state().mode != Mode::Pad {
+                        set_mode(main, Mode::Pad);
+                    } else {
+                        render_overlay(main);
+                    }
+                }
                 return 0;
             }
             if id == IDC_TASKBAR_SETTINGS {
@@ -2009,6 +2344,9 @@ unsafe extern "system" fn settings_wndproc(hwnd: Hwnd, msg: u32, w: usize, l: is
                 if let Some(ui) = SETTINGS_UI.take() {
                     if ui.font != 0 {
                         DeleteObject(ui.font);
+                    }
+                    if ui.color_brush != 0 {
+                        DeleteObject(ui.color_brush);
                     }
                 }
                 UI_FONT = 0;
@@ -2586,6 +2924,20 @@ fn main() {
             autostart: touch_cursor::logic::Autostart::Off,
             start_pad: false,
             shortcut: true,
+            kb_show: true,
+            hint_show: true,
+            hint_text: touch_cursor::logic::DEFAULT_HINT_TEXT.to_string(),
+            hint_color: 0x00B0B0B0,
+            kb_fx: 0.97,
+            kb_fy: 0.93,
+            hint_fx: -1.0,
+            hint_fy: 1.0,
+            edit_layout: false,
+            edit_drag: 0,
+            edit_id: 0,
+            edit_grab_dx: 0.0,
+            edit_grab_dy: 0.0,
+            edit_last_render: 0,
             deadzone: false,
 
             dragging: false,
