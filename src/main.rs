@@ -257,6 +257,7 @@ extern "system" {
     fn SetWindowPos(hwnd: Hwnd, after: Hwnd, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
     fn GetSystemMetrics(index: i32) -> i32;
     fn GetDpiForSystem() -> u32;
+    fn GetSysColor(index: i32) -> u32;
     fn GetPointerInfo(pointer_id: u32, info: *mut PointerInfo) -> i32;
     fn SendInput(count: u32, inputs: *const Input, size: i32) -> u32;
     fn LoadCursorW(instance: Hinstance, name: usize) -> isize;
@@ -1671,6 +1672,7 @@ const IDC_STARTPAD: usize = 2004;
 const IDC_SAVE: usize = 2005;
 const IDC_SHORTCUT: usize = 2006;
 const IDC_TASKBAR_SETTINGS: usize = 2007;
+const IDC_CALIB_SAVE: usize = 3001;
 const WM_COMMAND: u32 = 0x0111;
 const WM_SETFONT: u32 = 0x0030;
 const BM_GETCHECK: u32 = 0x00F0;
@@ -1908,6 +1910,9 @@ const DT_WORDBREAK: u32 = 0x0010;
 struct Calib {
     main_hwnd: Hwnd,
     resume_pad: bool, // 開く前にパッドが出ていたか (閉じたら戻す)
+    scale: f32,       // DPI 倍率 (描画と部品の拡大用)
+    font: isize,      // スケール済みフォント (保存ボタン用、閉じるとき破棄)
+    save_btn: Hwnd,   // 結果画面の「保存して閉じる」(本物のボタン)
     step: u32, // 0 intro, 1 tap, 2 double-tap, 3 hold, 4 drag, 5 result
     count: usize,
     tracking: bool,
@@ -1956,6 +1961,9 @@ fn open_calibration(main: Hwnd) {
         CALIB = Some(Calib {
             main_hwnd: main,
             resume_pad,
+            scale: 1.0,
+            font: 0,
+            save_btn: 0,
             step: 0,
             count: 0,
             tracking: false,
@@ -2004,7 +2012,13 @@ fn open_calibration(main: Hwnd) {
             RegisterClassW(&wc);
         }
         let (sw, sh) = (GetSystemMetrics(0), GetSystemMetrics(1));
-        let (w, h) = (820, 580);
+        // 設定画面と同じく DPI 倍率で拡大する
+        let dpi_scale = GetDpiForSystem() as f32 / 96.0;
+        if let Some(c) = CALIB.as_mut() {
+            c.scale = dpi_scale;
+        }
+        let sc = |v: i32| (v as f32 * dpi_scale).round() as i32;
+        let (w, h) = (sc(820), sc(580));
         let hwnd = CreateWindowExW(
             0,
             wide("TouchCursorCalib").as_ptr(),
@@ -2028,6 +2042,26 @@ fn open_calibration(main: Hwnd) {
             return;
         }
         CALIB_HWND = hwnd;
+        // 結果画面用の保存ボタン (本物のボタン部品。最初は隠しておき、
+        // 結果のステップで出す)
+        UI_FONT = CreateFontW(-sc(13), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 0, 0, wide("Yu Gothic UI").as_ptr());
+        let btn = make_control(hwnd, "BUTTON", "保存して閉じる", 0, 0, 0, sc(260), sc(44), IDC_CALIB_SAVE);
+        let mut crc = Rect::default();
+        GetClientRect(hwnd, &mut crc);
+        SetWindowPos(
+            btn,
+            0,
+            (crc.right - sc(260)) / 2,
+            crc.bottom - sc(44) - sc(24),
+            sc(260),
+            sc(44),
+            0,
+        );
+        ShowWindow(btn, 0); // SW_HIDE
+        if let Some(c) = CALIB.as_mut() {
+            c.font = UI_FONT;
+            c.save_btn = btn;
+        }
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
     }
@@ -2078,21 +2112,6 @@ fn calib_pointer(hwnd: Hwnd, msg: u32, w: usize) {
             if c.step == 0 {
                 c.step = 1;
                 c.ignore_up = true;
-            } else if c.step == 5 {
-                // 保存ボタン
-                let mut rc = Rect::default();
-                unsafe { GetClientRect(hwnd, &mut rc) };
-                let (bw, bh) = (260, 64);
-                let (bx, by) = ((rc.right - bw) / 2, rc.bottom - bh - 28);
-                if (x as i32) >= bx && (x as i32) < bx + bw && (y as i32) >= by && (y as i32) < by + bh {
-                    let st = state();
-                    st.arb_window = c.new_arb;
-                    st.longpress_ms = c.new_longpress;
-                    st.tap_max_move = c.new_tap_move;
-                    save_settings();
-                    unsafe { DestroyWindow(hwnd) };
-                    return;
-                }
             } else if c.step == 4 && c.drag_phase == 0 && c.drag_first_up != 0 && now - c.drag_first_up <= 800 {
                 // ドラッグ計測の2回目タッチ開始
                 c.drag_intervals.push(now - c.drag_first_up);
@@ -2217,6 +2236,9 @@ fn calib_pointer(hwnd: Hwnd, msg: u32, w: usize) {
         }
         _ => {}
     }
+    if c.step == 5 && c.save_btn != 0 {
+        unsafe { ShowWindow(c.save_btn, SW_SHOW) };
+    }
     unsafe { InvalidateRect(hwnd, std::ptr::null(), 1) };
 }
 
@@ -2238,13 +2260,16 @@ fn calib_paint(hwnd: Hwnd) {
         let hdc = BeginPaint(hwnd, &mut ps);
         let mut rc = Rect::default();
         GetClientRect(hwnd, &mut rc);
-        let bg = CreateSolidBrush(0x002E2A28);
+        // 設定画面と揃えた標準ダイアログの色 (システム色) と DPI 倍率
+        let scale = calib().scale;
+        let sc = |v: i32| (v as f32 * scale).round() as i32;
+        let bg = CreateSolidBrush(GetSysColor(5)); // COLOR_WINDOW
         FillRect(hdc, &rc, bg);
         DeleteObject(bg);
         SetBkMode(hdc, 1); // TRANSPARENT
-        SetTextColor(hdc, 0x00F2F2F2);
-        let font_big = CreateFontW(34, 0, 0, 0, 600, 0, 0, 0, 0, 0, 0, 0, 0, wide("Yu Gothic UI").as_ptr());
-        let font_mid = CreateFontW(22, 0, 0, 0, 400, 0, 0, 0, 0, 0, 0, 0, 0, wide("Yu Gothic UI").as_ptr());
+        SetTextColor(hdc, GetSysColor(8)); // COLOR_WINDOWTEXT
+        let font_big = CreateFontW(-sc(24), 0, 0, 0, 600, 0, 0, 0, 0, 0, 0, 0, 0, wide("Yu Gothic UI").as_ptr());
+        let font_mid = CreateFontW(-sc(14), 0, 0, 0, 400, 0, 0, 0, 0, 0, 0, 0, 0, wide("Yu Gothic UI").as_ptr());
         let c = calib();
         let dots = |n: usize| -> String {
             let mut s = String::new();
@@ -2289,29 +2314,14 @@ fn calib_paint(hwnd: Hwnd) {
             }
         };
         let old = SelectObject(hdc, font_big);
-        let mut r1 = Rect { left: 44, top: 36, right: rc.right - 44, bottom: 110 };
+        let mut r1 = Rect { left: sc(44), top: sc(36), right: rc.right - sc(44), bottom: sc(110) };
         calib_text(hdc, &title, &mut r1);
         SelectObject(hdc, font_mid);
-        let mut r2 = Rect { left: 44, top: 120, right: rc.right - 44, bottom: rc.bottom - 120 };
+        let mut r2 = Rect { left: sc(44), top: sc(120), right: rc.right - sc(44), bottom: rc.bottom - sc(96) };
         calib_text(hdc, &body, &mut r2);
         SelectObject(hdc, old);
         DeleteObject(font_big);
         DeleteObject(font_mid);
-        if c.step == 5 {
-            let (bw, bh) = (260, 64);
-            let (bx, by) = ((rc.right - bw) / 2, rc.bottom - bh - 28);
-            let btn = Rect { left: bx, top: by, right: bx + bw, bottom: by + bh };
-            let brush = CreateSolidBrush(0x000080FF);
-            FillRect(hdc, &btn, brush);
-            DeleteObject(brush);
-            let f = CreateFontW(24, 0, 0, 0, 600, 0, 0, 0, 0, 0, 0, 0, 0, wide("Yu Gothic UI").as_ptr());
-            let o2 = SelectObject(hdc, f);
-            SetTextColor(hdc, 0x00FFFFFF);
-            let mut rb = btn;
-            calib_text(hdc, "      保存して閉じる", &mut rb);
-            SelectObject(hdc, o2);
-            DeleteObject(f);
-        }
         EndPaint(hwnd, &ps);
     }
 }
@@ -2326,6 +2336,18 @@ unsafe extern "system" fn calib_wndproc(hwnd: Hwnd, msg: u32, w: usize, l: isize
             calib_paint(hwnd);
             0
         }
+        WM_COMMAND => {
+            if (w & 0xFFFF) == IDC_CALIB_SAVE {
+                let c = calib();
+                let st = state();
+                st.arb_window = c.new_arb;
+                st.longpress_ms = c.new_longpress;
+                st.tap_max_move = c.new_tap_move;
+                save_settings();
+                unsafe { DestroyWindow(hwnd) };
+            }
+            0
+        }
         WM_CLOSE => {
             unsafe { DestroyWindow(hwnd) };
             0
@@ -2338,8 +2360,15 @@ unsafe extern "system" fn calib_wndproc(hwnd: Hwnd, msg: u32, w: usize, l: isize
                     .unwrap_or((0, false))
             };
             unsafe {
+                if let Some(c) = CALIB.take() {
+                    if c.font != 0 {
+                        DeleteObject(c.font);
+                    }
+                }
+                if UI_FONT != 0 {
+                    UI_FONT = 0;
+                }
                 CALIB_HWND = 0;
-                CALIB = None;
             }
             if main != 0 && resume {
                 set_mode(main, Mode::Pad);
