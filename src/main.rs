@@ -352,6 +352,7 @@ struct ShellExecuteInfoW {
 #[link(name = "shell32")]
 extern "system" {
     fn ShellExecuteExW(info: *mut ShellExecuteInfoW) -> i32;
+    fn ShellExecuteW(hwnd: Hwnd, op: *const u16, file: *const u16, params: *const u16, dir: *const u16, show: i32) -> isize;
     fn SHGetKnownFolderPath(id: *const Guid, flags: u32, token: isize, path: *mut *mut u16) -> i32;
 }
 
@@ -1668,6 +1669,7 @@ const IDC_SCOPE_ADMIN: usize = 2003;
 const IDC_STARTPAD: usize = 2004;
 const IDC_SAVE: usize = 2005;
 const IDC_SHORTCUT: usize = 2006;
+const IDC_TASKBAR_SETTINGS: usize = 2007;
 const WM_COMMAND: u32 = 0x0111;
 const WM_SETFONT: u32 = 0x0030;
 const BM_GETCHECK: u32 = 0x00F0;
@@ -1770,7 +1772,7 @@ fn open_settings(_main: Hwnd) {
         make_control(hwnd, "STATIC", "管理者権限はタスクスケジューラへの登録です（登録・解除のときに UAC が出ます）", 0, 36, 100, 460, 18, 0);
         let chk_startpad = make_control(hwnd, "BUTTON", "アプリ起動時にパッドを有効にする", BS_AUTOCHECKBOX, 16, 136, 460, 24, IDC_STARTPAD);
         make_control(hwnd, "BUTTON", "デスクトップにショートカットを作成", 0, 16, 168, 300, 30, IDC_SHORTCUT);
-        make_control(hwnd, "STATIC", "タスクバーに固定するには、ショートカットを右クリック → その他のオプション → タスクバーにピン留め", 0, 16, 206, 480, 18, 0);
+        make_control(hwnd, "BUTTON", "Windows のタスクバー設定を開く", 0, 16, 206, 300, 30, IDC_TASKBAR_SETTINGS);
         make_control(hwnd, "BUTTON", "保存して閉じる", 0, 372, 238, 128, 32, IDC_SAVE);
         let st = state();
         set_check(chk_autostart, st.autostart != Autostart::Off);
@@ -1824,6 +1826,13 @@ unsafe extern "system" fn settings_wndproc(hwnd: Hwnd, msg: u32, w: usize, l: is
     match msg {
         WM_COMMAND => {
             let id = w & 0xFFFF;
+            if id == IDC_TASKBAR_SETTINGS {
+                // Windows 設定の「個人用設定 → タスク バー」を直接開く
+                let uri = wide("ms-settings:taskbar");
+                let op = wide("open");
+                ShellExecuteW(hwnd, op.as_ptr(), uri.as_ptr(), std::ptr::null(), std::ptr::null(), 5);
+                return 0;
+            }
             if id == IDC_SHORTCUT {
                 let ok = create_desktop_shortcut();
                 msgbox(
