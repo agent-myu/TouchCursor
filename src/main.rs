@@ -1538,11 +1538,10 @@ fn move_pointer(hwnd: Hwnd, msg: u32, x: f32, y: f32, now: u64) {
 
 fn contact_down(hwnd: Hwnd, id: u32, x: f32, y: f32, now: u64) {
     if state().mode == Mode::Pad && state().kb_show {
-        // キーボードボタン: 仮想キーボードを開いてパッドを隠す
-        // (パッドが出たままだとキーへのタッチも横取りしてしまうため)
+        // キーボードボタン: 仮想キーボードを開く。タッチキーボードは
+        // オーバーレイより上に表示されるので、パッドは出したままでよい
         let kr = kb_rect();
         if x >= kr.left as f32 && x < kr.right as f32 && y >= kr.top as f32 && y < kr.bottom as f32 {
-            set_mode(hwnd, Mode::Hidden);
             toggle_touch_keyboard();
             return;
         }
