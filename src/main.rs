@@ -835,6 +835,25 @@ fn apply_hole(hwnd: Hwnd, force: bool) {
     }
 }
 
+/// 物理タッチパッド等で実カーソルだけが動いたとき、穴を実カーソルへ
+/// 追従させる。穴は自前座標にしか付いてこない作りだったので、物理
+/// クリックがオーバーレイに吸われて死ぬ問題への対処
+fn on_hole_timer(hwnd: Hwnd) {
+    let st = state();
+    if st.mode != Mode::Pad {
+        return;
+    }
+    let mut pt = Point::default();
+    unsafe { GetCursorPos(&mut pt) };
+    if (pt.x - st.cursor_x.round() as i32).abs() >= 3
+        || (pt.y - st.cursor_y.round() as i32).abs() >= 3
+    {
+        st.cursor_x = pt.x as f32;
+        st.cursor_y = pt.y as f32;
+        apply_hole(hwnd, false);
+    }
+}
+
 /// ボタンエリア (画面右下)。オーバーレイ内蔵。
 fn btn_rect() -> Rect {
     let (sw, sh) = unsafe { (GetSystemMetrics(0), GetSystemMetrics(1)) };
@@ -1190,8 +1209,12 @@ fn set_mode(hwnd: Hwnd, mode: Mode) {
                 st.hole_cx = -10000;
                 st.hole_cy = -10000;
                 apply_hole(hwnd, true);
+                // 物理タッチパッド等で実カーソルだけが動いても、穴が
+                // 追従するよう見張る (タイマ 7)
+                SetTimer(hwnd, 7, 50, 0);
             }
             Mode::Hidden => {
+                KillTimer(hwnd, 7);
                 SetWindowRgn(hwnd, 0, 1);
                 ShowWindow(hwnd, SW_HIDE);
             }
@@ -1743,6 +1766,8 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w: usize, l: isize) -> 
                 on_click_timer(hwnd);
             } else if w == 5 {
                 on_post_up_timer(hwnd);
+            } else if w == 7 {
+                on_hole_timer(hwnd);
             } else {
                 on_timer(hwnd);
             }
