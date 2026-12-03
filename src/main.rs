@@ -547,8 +547,10 @@ fn create_desktop_shortcut_for(exe: &str) -> bool {
             let mut pf: *mut c_void = std::ptr::null_mut();
             if qi(obj, &IID_IPERSIST_FILE, &mut pf) == 0 && !pf.is_null() {
                 let pv = *(pf as *const *const usize);
+                // IPersistFile は IPersist (GetClassID=3) を継ぐので
+                // IsDirty=4, Load=5, Save=6, SaveCompleted=7, GetCurFile=8
                 let save: extern "system" fn(*mut c_void, *const u16, i32) -> i32 =
-                    std::mem::transmute(*pv.add(5));
+                    std::mem::transmute(*pv.add(6));
                 let lnk = desktop_dir().join("TouchCursor.lnk");
                 let lnk_w = wide(&lnk.to_string_lossy());
                 result = save(pf, lnk_w.as_ptr(), 1) == 0;
