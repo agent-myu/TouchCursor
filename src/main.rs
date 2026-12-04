@@ -78,6 +78,7 @@ const MENU_QUIT: usize = 1002;
 const MENU_UPDATE: usize = 1003;
 const MENU_CALIB: usize = 1004;
 const MENU_SETTINGS: usize = 1005;
+const MENU_MCP_STOP: usize = 1006;
 
 const MB_OK: u32 = 0x0000_0000;
 const MB_OKCANCEL: u32 = 0x0000_0001;
@@ -842,6 +843,8 @@ struct State {
     hint_font_pt: u32,      // ヘルプのフォントサイズ pt (設定)
     hint_font_bold: bool,
     hint_font_italic: bool,
+    mcp_active: bool,  // TouchCursorMCP が操作中 (パッドは譲る)
+    mcp_prev_pad: bool, // MCP が始まる前にパッドが出ていたか
     edit_target: u8,   // 移動中の要素 (0 なし, 1 キーボードボタン, 2 説明文)
     move_last_x: f32,  // 移動モード中の直前の指位置
     move_last_y: f32,
@@ -1348,7 +1351,9 @@ fn kb_rect() -> Rect {
 // ---------- トレイアイコン ----------
 fn tray_data(hwnd: Hwnd) -> NotifyIconDataW {
     let mut tip = [0u16; 128];
-    let label = if is_elevated() {
+    let label = if state().mcp_active {
+        "TouchCursor（MCP中）"
+    } else if is_elevated() {
         "TouchCursor（管理者）"
     } else {
         "TouchCursor"
@@ -1388,6 +1393,10 @@ fn tray_menu(hwnd: Hwnd) {
         let ver_label = wide(&format!("TouchCursor v{}", env!("CARGO_PKG_VERSION")));
         AppendMenuW(menu, 0x0003, 0, ver_label.as_ptr()); // MF_DISABLED | MF_GRAYED
         AppendMenuW(menu, 0x0800, 0, std::ptr::null()); // セパレータ
+        if state().mcp_active {
+            AppendMenuW(menu, 0, MENU_MCP_STOP, wide("MCPを終了").as_ptr());
+            AppendMenuW(menu, 0x0800, 0, std::ptr::null());
+        }
         AppendMenuW(menu, 0, MENU_CALIB, wide("キャリブレーション").as_ptr());
         AppendMenuW(menu, 0, MENU_SETTINGS, wide("設定").as_ptr());
         AppendMenuW(menu, 0, MENU_UPDATE, wide("アップデートを確認").as_ptr());
@@ -1408,6 +1417,11 @@ fn tray_menu(hwnd: Hwnd) {
         );
         DestroyMenu(menu);
         match cmd as usize {
+            MENU_MCP_STOP => {
+                // フラグファイルを消す。ブリッジは消失を検知して終わる
+                let _ = std::fs::remove_file(settings_path().with_file_name("mcp-active"));
+                check_mcp_flag(hwnd);
+            }
             MENU_CALIB => open_calibration(hwnd),
             MENU_SETTINGS => open_settings(hwnd),
             MENU_UPDATE => check_update(hwnd),
@@ -1419,9 +1433,44 @@ fn tray_menu(hwnd: Hwnd) {
     }
 }
 
+// ---------- TouchCursorMCP 連携 ----------
+
+/// ブリッジが置く mcp-active ファイルが新しければ「MCP中」。
+/// MCP中はパッドを隠して操作権を譲り、終われば元の表示に戻す
+fn check_mcp_flag(hwnd: Hwnd) {
+    let st = state();
+    let path = settings_path().with_file_name("mcp-active");
+    let fresh = std::fs::metadata(&path)
+        .and_then(|m| m.modified())
+        .map(|t| t.elapsed().map(|e| e.as_secs() <= 3).unwrap_or(false))
+        .unwrap_or(false);
+    if fresh && !st.mcp_active {
+        st.mcp_active = true;
+        st.mcp_prev_pad = st.mode == Mode::Pad;
+        if st.mode == Mode::Pad {
+            set_mode(hwnd, Mode::Hidden);
+        }
+        // ツールチップごと更新する
+        let mut d = tray_data(hwnd);
+        unsafe { Shell_NotifyIconW(NIM_MODIFY, &mut d) };
+    } else if !fresh && st.mcp_active {
+        st.mcp_active = false;
+        let mut d = tray_data(hwnd);
+        unsafe { Shell_NotifyIconW(NIM_MODIFY, &mut d) };
+        if st.mcp_prev_pad {
+            st.mcp_prev_pad = false;
+            set_mode(hwnd, Mode::Pad);
+        }
+    }
+}
+
 // ---------- モード切替 ----------
 fn set_mode(hwnd: Hwnd, mode: Mode) {
     let st = state();
+    // MCP中はパッドを出さない (操作権はブリッジ側)
+    if mode == Mode::Pad && st.mcp_active {
+        return;
+    }
     st.mode = mode;
     st.contacts.clear();
     st.session_max_contacts = 0;
@@ -2099,6 +2148,8 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w: usize, l: isize) -> 
                 on_post_up_timer(hwnd);
             } else if w == 7 {
                 on_hole_timer(hwnd);
+            } else if w == 9 {
+                check_mcp_flag(hwnd);
             } else {
                 on_timer(hwnd);
             }
@@ -3109,6 +3160,8 @@ fn main() {
             hint_font_pt: 12,
             hint_font_bold: false,
             hint_font_italic: false,
+            mcp_active: false,
+            mcp_prev_pad: false,
             edit_target: 0,
             move_last_x: 0.0,
             move_last_y: 0.0,
@@ -3154,6 +3207,8 @@ fn main() {
         RegisterHotKey(hwnd, HOTKEY_QUIT, MOD_CONTROL | MOD_ALT, VK_Q as u32);
         let mut d = tray_data(hwnd);
         Shell_NotifyIconW(NIM_ADD, &mut d);
+        // MCP中フラグの監視 (1秒ごと)
+        SetTimer(hwnd, 9, 1000, 0);
         // 起動時はトレイ常駐が既定。パッドは設定 (start_pad) がオンの
         // ときだけ最初から出す
         if state().start_pad {
