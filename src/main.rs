@@ -464,6 +464,7 @@ fn load_settings() {
     st.autostart = s.autostart;
     st.start_pad = s.start_pad;
     st.shortcut = s.shortcut;
+    st.mcp_show = s.mcp_show;
     st.kb_show = s.kb_show;
     st.hint_show = s.hint_show;
     st.hint_text = s.hint_text.clone();
@@ -491,6 +492,7 @@ fn save_settings() {
         autostart: st.autostart,
         start_pad: st.start_pad,
         shortcut: st.shortcut,
+        mcp_show: st.mcp_show,
         kb_show: st.kb_show,
         hint_show: st.hint_show,
         hint_text: st.hint_text.clone(),
@@ -860,6 +862,7 @@ struct State {
     shortcut: bool,    // デスクトップにショートカットを置くか (設定)
     kb_show: bool,     // 仮想キーボードボタンを表示するか (設定)
     hint_show: bool,   // 説明文を表示するか (設定)
+    mcp_show: bool,    // MCPボタンを表示するか (設定)
     hint_text: String, // 説明文の文言 (設定)
     hint_color: u32,   // 説明文の色 0xRRGGBB (設定)
     kb_fx: f32,        // キーボードボタンの位置 (作業領域比)
@@ -1716,7 +1719,7 @@ fn move_pointer(hwnd: Hwnd, msg: u32, x: f32, y: f32, now: u64) {
 }
 
 fn contact_down(hwnd: Hwnd, id: u32, x: f32, y: f32, now: u64) {
-    if state().mode == Mode::Pad {
+    if state().mode == Mode::Pad && state().mcp_show {
         // MCPボタン: ブリッジを起動する (範囲の選択はブリッジ側)
         let mr = mcp_rect();
         if x >= mr.left as f32 && x < mr.right as f32 && y >= mr.top as f32 && y < mr.bottom as f32 {
@@ -2033,7 +2036,7 @@ fn render_overlay(hwnd: Hwnd) {
         }
 
         // MCPボタン: 濃いグレー地に "MCP" の文字
-        {
+        if state().mcp_show {
             let mr = mcp_rect();
             let mgray = CreateSolidBrush(0x00404040);
             FillRect(mem_dc, &mr, mgray);
@@ -2480,6 +2483,7 @@ const IDC_FONT_BTN: usize = 2019;
 const IDC_MCP_INSTALL: usize = 2020;
 const IDC_MCP_STATUS: usize = 2021;
 const IDC_MOVE_MCP: usize = 2022;
+const IDC_MCP_SHOW: usize = 2023;
 const IDC_KB_SHOW: usize = 2013;
 const IDC_HINT_SHOW: usize = 2014;
 const IDC_HINT_TEXT: usize = 2015;
@@ -2502,6 +2506,7 @@ struct SettingsUi {
     chk_shortcut: Hwnd,
     chk_kb_show: Hwnd,
     chk_hint_show: Hwnd,
+    chk_mcp_show: Hwnd,
     edit_text: Hwnd,
     swatch: Hwnd,
     color_rgb: u32,
@@ -2584,7 +2589,7 @@ fn open_settings(main: Hwnd) {
         // 窓・部品・フォントを丸ごと拡大する
         let dpi_scale = GetDpiForSystem() as f32 / 96.0;
         let sc = |v: i32| (v as f32 * dpi_scale).round() as i32;
-        let (w, h) = (sc(520), sc(592));
+        let (w, h) = (sc(520), sc(630));
         let title = wide("TouchCursor 設定");
         let hwnd = CreateWindowExW(
             0,
@@ -2623,12 +2628,12 @@ fn open_settings(main: Hwnd) {
         make_control(hwnd, "BUTTON", "文字の色", 0, sc(16), sc(424), sc(110), sc(28), IDC_COLOR_BTN);
         let swatch = make_control(hwnd, "STATIC", "", 0, sc(134), sc(424), sc(36), sc(28), IDC_COLOR_SWATCH);
         make_control(hwnd, "BUTTON", "フォント", 0, sc(196), sc(424), sc(110), sc(28), IDC_FONT_BTN);
-        make_control(hwnd, "STATIC", "MCP 連携（TouchCursorMCP）", 0, sc(16), sc(464), sc(460), sc(18), 0);
-        make_control(hwnd, "STATIC", "", 0, sc(16), sc(490), sc(300), sc(26), IDC_MCP_STATUS);
-        make_control(hwnd, "BUTTON", "インストール / 更新", 0, sc(332), sc(486), sc(168), sc(30), IDC_MCP_INSTALL);
-        make_control(hwnd, "BUTTON", "表示位置を調整", 0, sc(16), sc(524), sc(180), sc(30), IDC_MOVE_MCP);
-        make_control(hwnd, "BUTTON", "保存", 0, sc(332), sc(528), sc(80), sc(32), IDC_SAVE);
-        make_control(hwnd, "BUTTON", "閉じる", 0, sc(420), sc(528), sc(80), sc(32), IDC_CLOSE_BTN);
+        let chk_mcp_show = make_control(hwnd, "BUTTON", "MCP呼び出しパッドを表示する", BS_AUTOCHECKBOX, sc(16), sc(462), sc(484), sc(24), IDC_MCP_SHOW);
+        make_control(hwnd, "BUTTON", "表示位置を調整", 0, sc(36), sc(490), sc(180), sc(28), IDC_MOVE_MCP);
+        make_control(hwnd, "STATIC", "", 0, sc(16), sc(528), sc(300), sc(26), IDC_MCP_STATUS);
+        make_control(hwnd, "BUTTON", "インストール / 更新", 0, sc(332), sc(524), sc(168), sc(30), IDC_MCP_INSTALL);
+        make_control(hwnd, "BUTTON", "保存", 0, sc(332), sc(566), sc(80), sc(32), IDC_SAVE);
+        make_control(hwnd, "BUTTON", "閉じる", 0, sc(420), sc(566), sc(80), sc(32), IDC_CLOSE_BTN);
         let st = state();
         set_check(chk_shortcut, shortcut_path().exists());
         set_check(chk_autostart, st.autostart != Autostart::Off);
@@ -2640,6 +2645,7 @@ fn open_settings(main: Hwnd) {
         EnableWindow(radio_admin, radios_on as i32);
         set_check(chk_kb_show, st.kb_show);
         set_check(chk_hint_show, st.hint_show);
+        set_check(chk_mcp_show, st.mcp_show);
         SetWindowTextW(edit_text, wide(&st.hint_text).as_ptr());
         refresh_mcp_status(hwnd);
         let color_brush = CreateSolidBrush(swap_rb(st.hint_color));
@@ -2647,6 +2653,7 @@ fn open_settings(main: Hwnd) {
             chk_shortcut,
             chk_kb_show,
             chk_hint_show,
+            chk_mcp_show,
             edit_text,
             swatch,
             color_rgb: st.hint_color,
@@ -2680,6 +2687,7 @@ fn settings_save(hwnd: Hwnd) {
     let want_shortcut = get_check(ui.chk_shortcut);
     let kb_show = get_check(ui.chk_kb_show);
     let hint_show = get_check(ui.chk_hint_show);
+    let mcp_show = get_check(ui.chk_mcp_show);
     let hint_color = ui.color_rgb;
     let (font_face, font_pt, font_bold, font_italic) = (
         ui.font_face.clone(),
@@ -2717,6 +2725,7 @@ fn settings_save(hwnd: Hwnd) {
     st.shortcut = want_shortcut;
     st.kb_show = kb_show;
     st.hint_show = hint_show;
+    st.mcp_show = mcp_show;
     st.hint_text = hint_text;
     st.hint_color = hint_color;
     st.hint_font_face = font_face;
@@ -2826,6 +2835,7 @@ unsafe extern "system" fn settings_wndproc(hwnd: Hwnd, msg: u32, w: usize, l: is
                     state().kb_show = true;
                     state().edit_target = 1;
                 } else if id == IDC_MOVE_MCP {
+                    state().mcp_show = true;
                     state().edit_target = 3;
                 } else {
                     state().hint_show = true;
@@ -3459,6 +3469,7 @@ fn main() {
             shortcut: true,
             kb_show: true,
             hint_show: true,
+            mcp_show: true,
             hint_text: touch_cursor::logic::DEFAULT_HINT_TEXT.to_string(),
             hint_color: 0x00B0B0B0,
             kb_fx: 0.97,

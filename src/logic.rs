@@ -36,6 +36,8 @@ pub struct Settings {
     pub kb_show: bool,
     /// 説明文を表示するか
     pub hint_show: bool,
+    /// MCPボタンを表示するか
+    pub mcp_show: bool,
     /// 説明文の文言
     pub hint_text: String,
     /// 説明文の色 (0xRRGGBB)
@@ -78,6 +80,7 @@ impl Default for Settings {
             shortcut: true,
             kb_show: true,
             hint_show: true,
+            mcp_show: true,
             hint_text: DEFAULT_HINT_TEXT.to_string(),
             hint_color: 0x00B0B0B0,
             kb_fx: 0.97,
@@ -153,6 +156,9 @@ pub fn parse_settings(text: &str) -> Settings {
             "hint_show" => {
                 s.hint_show = val == "1";
             }
+            "mcp_show" => {
+                s.mcp_show = val == "1";
+            }
             "version" => {
                 s.version = val.to_string();
             }
@@ -226,7 +232,7 @@ pub fn settings_to_string(s: &Settings) -> String {
         Autostart::Admin => "admin",
     };
     format!(
-        "arb_window_ms={}\nlongpress_ms={}\ngain={:.2}\ntap_max_move_px={:.0}\nautostart={}\nstart_pad={}\nshortcut={}\nkb_show={}\nhint_show={}\nhint_text={}\nhint_color={:06X}\nkb_pos={:.3},{:.3}\nhint_pos={:.3},{:.3}\nmcp_pos={:.3},{:.3}\nhint_font={}\nhint_font_pt={}\nhint_font_bold={}\nhint_font_italic={}\nmcp_version={}\nversion={}\n",
+        "arb_window_ms={}\nlongpress_ms={}\ngain={:.2}\ntap_max_move_px={:.0}\nautostart={}\nstart_pad={}\nshortcut={}\nkb_show={}\nhint_show={}\nmcp_show={}\nhint_text={}\nhint_color={:06X}\nkb_pos={:.3},{:.3}\nhint_pos={:.3},{:.3}\nmcp_pos={:.3},{:.3}\nhint_font={}\nhint_font_pt={}\nhint_font_bold={}\nhint_font_italic={}\nmcp_version={}\nversion={}\n",
         s.arb_window_ms,
         s.longpress_ms,
         s.gain,
@@ -236,6 +242,7 @@ pub fn settings_to_string(s: &Settings) -> String {
         if s.shortcut { 1 } else { 0 },
         if s.kb_show { 1 } else { 0 },
         if s.hint_show { 1 } else { 0 },
+        if s.mcp_show { 1 } else { 0 },
         s.hint_text.replace(['\n', '\r'], " "),
         s.hint_color,
         s.kb_fx,
@@ -349,6 +356,7 @@ mod tests {
             shortcut: false,
             kb_show: false,
             hint_show: false,
+            mcp_show: false,
             hint_text: "テスト文言".to_string(),
             hint_color: 0x00112233,
             kb_fx: 0.5,
