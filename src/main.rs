@@ -846,6 +846,7 @@ struct State {
     hint_font_italic: bool,
     mcp_active: bool,  // TouchCursorMCP が操作中 (パッドは譲る)
     mcp_prev_pad: bool, // MCP が始まる前にパッドが出ていたか
+    mcp_child: Option<std::process::Child>, // 起動したブリッジ (終了監視と kill に使う)
     edit_target: u8,   // 移動中の要素 (0 なし, 1 キーボードボタン, 2 説明文)
     move_last_x: f32,  // 移動モード中の直前の指位置
     move_last_y: f32,
@@ -1366,8 +1367,12 @@ fn mcp_rect() -> Rect {
     }
 }
 
-/// TouchCursorMCP.exe を同じフォルダから起動する
-fn launch_mcp() {
+/// TouchCursorMCP.exe を同じフォルダから起動する。
+/// 子プロセスを保持し、生きている間を「MCP中」とする (ファイルは使わない)
+fn launch_mcp(hwnd: Hwnd) {
+    if state().mcp_active {
+        return;
+    }
     let path = settings_path().with_file_name("TouchCursorMCP.exe");
     if !path.exists() {
         unsafe {
@@ -1380,7 +1385,75 @@ fn launch_mcp() {
         }
         return;
     }
-    let _ = std::process::Command::new(&path).spawn();
+    match std::process::Command::new(&path).spawn() {
+        Ok(child) => {
+            state().mcp_child = Some(child);
+            enter_mcp(hwnd);
+        }
+        Err(_) => unsafe {
+            MessageBoxW(
+                0,
+                wide("TouchCursorMCP.exe を起動できませんでした。").as_ptr(),
+                wide("TouchCursor").as_ptr(),
+                0x40,
+            );
+        },
+    }
+}
+
+/// MCP中 に入る (パッドを退かせ、トレイに状態を出す)
+fn enter_mcp(hwnd: Hwnd) {
+    let st = state();
+    if st.mcp_active {
+        return;
+    }
+    st.mcp_active = true;
+    st.mcp_prev_pad = st.mode == Mode::Pad;
+    if st.mode == Mode::Pad {
+        set_mode(hwnd, Mode::Hidden);
+    }
+    let mut d = tray_data(hwnd);
+    unsafe { Shell_NotifyIconW(NIM_MODIFY, &mut d) };
+}
+
+/// MCP中 を終える (パッドを元に戻す)
+fn exit_mcp(hwnd: Hwnd) {
+    let st = state();
+    if !st.mcp_active {
+        return;
+    }
+    st.mcp_active = false;
+    let mut d = tray_data(hwnd);
+    unsafe { Shell_NotifyIconW(NIM_MODIFY, &mut d) };
+    if st.mcp_prev_pad {
+        st.mcp_prev_pad = false;
+        set_mode(hwnd, Mode::Pad);
+    }
+}
+
+/// ブリッジを止める (手元の人が常に勝つ)
+fn stop_mcp(hwnd: Hwnd) {
+    if let Some(mut child) = state().mcp_child.take() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    exit_mcp(hwnd);
+}
+
+/// タイマから子プロセスの終了を見張る
+fn watch_mcp(hwnd: Hwnd) {
+    let st = state();
+    if !st.mcp_active {
+        return;
+    }
+    let done = match st.mcp_child.as_mut() {
+        Some(child) => matches!(child.try_wait(), Ok(Some(_)) | Err(_)),
+        None => true,
+    };
+    if done {
+        st.mcp_child = None;
+        exit_mcp(hwnd);
+    }
 }
 
 // ---------- トレイアイコン ----------
@@ -1455,12 +1528,8 @@ fn tray_menu(hwnd: Hwnd) {
         );
         DestroyMenu(menu);
         match cmd as usize {
-            MENU_MCP_START => launch_mcp(),
-            MENU_MCP_STOP => {
-                // フラグファイルを消す。ブリッジは消失を検知して終わる
-                let _ = std::fs::remove_file(settings_path().with_file_name("mcp-active"));
-                check_mcp_flag(hwnd);
-            }
+            MENU_MCP_START => launch_mcp(hwnd),
+            MENU_MCP_STOP => stop_mcp(hwnd),
             MENU_CALIB => open_calibration(hwnd),
             MENU_SETTINGS => open_settings(hwnd),
             MENU_UPDATE => check_update(hwnd),
@@ -1473,35 +1542,7 @@ fn tray_menu(hwnd: Hwnd) {
 }
 
 // ---------- TouchCursorMCP 連携 ----------
-
-/// ブリッジが置く mcp-active ファイルが新しければ「MCP中」。
-/// MCP中はパッドを隠して操作権を譲り、終われば元の表示に戻す
-fn check_mcp_flag(hwnd: Hwnd) {
-    let st = state();
-    let path = settings_path().with_file_name("mcp-active");
-    let fresh = std::fs::metadata(&path)
-        .and_then(|m| m.modified())
-        .map(|t| t.elapsed().map(|e| e.as_secs() <= 3).unwrap_or(false))
-        .unwrap_or(false);
-    if fresh && !st.mcp_active {
-        st.mcp_active = true;
-        st.mcp_prev_pad = st.mode == Mode::Pad;
-        if st.mode == Mode::Pad {
-            set_mode(hwnd, Mode::Hidden);
-        }
-        // ツールチップごと更新する
-        let mut d = tray_data(hwnd);
-        unsafe { Shell_NotifyIconW(NIM_MODIFY, &mut d) };
-    } else if !fresh && st.mcp_active {
-        st.mcp_active = false;
-        let mut d = tray_data(hwnd);
-        unsafe { Shell_NotifyIconW(NIM_MODIFY, &mut d) };
-        if st.mcp_prev_pad {
-            st.mcp_prev_pad = false;
-            set_mode(hwnd, Mode::Pad);
-        }
-    }
-}
+// 起動・監視・停止は launch_mcp / watch_mcp / stop_mcp (MCP ボタン近く) を参照
 
 // ---------- モード切替 ----------
 fn set_mode(hwnd: Hwnd, mode: Mode) {
@@ -1629,7 +1670,7 @@ fn contact_down(hwnd: Hwnd, id: u32, x: f32, y: f32, now: u64) {
         // MCPボタン: ブリッジを起動する (範囲の選択はブリッジ側)
         let mr = mcp_rect();
         if x >= mr.left as f32 && x < mr.right as f32 && y >= mr.top as f32 && y < mr.bottom as f32 {
-            launch_mcp();
+            launch_mcp(hwnd);
             return;
         }
     }
@@ -2213,7 +2254,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w: usize, l: isize) -> 
             } else if w == 7 {
                 on_hole_timer(hwnd);
             } else if w == 9 {
-                check_mcp_flag(hwnd);
+                watch_mcp(hwnd);
             } else {
                 on_timer(hwnd);
             }
@@ -3226,6 +3267,7 @@ fn main() {
             hint_font_italic: false,
             mcp_active: false,
             mcp_prev_pad: false,
+            mcp_child: None,
             edit_target: 0,
             move_last_x: 0.0,
             move_last_y: 0.0,
