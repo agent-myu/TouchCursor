@@ -262,6 +262,7 @@ extern "system" {
     fn GetSysColor(index: i32) -> u32;
     fn SystemParametersInfoW(action: u32, ui_param: u32, pv: *mut c_void, win_ini: u32) -> i32;
     fn SetWindowTextW(hwnd: Hwnd, text: *const u16) -> i32;
+    fn GetDlgItem(hwnd: Hwnd, id: i32) -> Hwnd;
     fn GetWindowTextW(hwnd: Hwnd, text: *mut u16, max: i32) -> i32;
     fn FrameRect(hdc: isize, rect: *const Rect, brush: isize) -> i32;
     fn GetPointerInfo(pointer_id: u32, info: *mut PointerInfo) -> i32;
@@ -2081,6 +2082,117 @@ fn curl_err(prefix: &str, out: &std::process::Output) -> String {
     }
 }
 
+/// MCP ブリッジの状態表示 (exe があるかどうかだけを見る)
+fn refresh_mcp_status(settings_hwnd: Hwnd) {
+    let text = if settings_path().with_file_name("TouchCursorMCP.exe").exists() {
+        "状態：インストール済み"
+    } else {
+        "状態：未インストール"
+    };
+    unsafe {
+        let h = GetDlgItem(settings_hwnd, IDC_MCP_STATUS as i32);
+        if h != 0 {
+            SetWindowTextW(h, wide(text).as_ptr());
+        }
+    }
+}
+
+/// TouchCursorMCP の最新版を取得して自分のフォルダに配置する。
+/// 取得方法は自前アップデートと同じ (curl + tar、GitHub API は使わない)
+fn install_mcp(hwnd: Hwnd) {
+    let out = std::process::Command::new("curl.exe")
+        .args([
+            "-fsSL",
+            "-o",
+            "NUL",
+            "-w",
+            "%{url_effective}",
+            "https://github.com/agent-myu/TouchCursorMCP/releases/latest",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    let final_url = match out {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
+        Ok(o) => {
+            msgbox(hwnd, &curl_err("MCP の情報を取得できませんでした", &o), MB_OK);
+            return;
+        }
+        Err(e) => {
+            msgbox(hwnd, &format!("curl.exe を起動できませんでした: {}", e), MB_OK);
+            return;
+        }
+    };
+    let tag = match final_url.rsplit("/tag/").next() {
+        Some(t) if t.starts_with('v') => t.to_string(),
+        _ => {
+            msgbox(hwnd, "最新版のタグを読み取れませんでした", MB_OK);
+            return;
+        }
+    };
+    let url = format!(
+        "https://github.com/agent-myu/TouchCursorMCP/releases/download/{}/TouchCursorMCP.zip",
+        tag
+    );
+    let dir = std::env::temp_dir().join("TouchCursorMCP-install");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::create_dir_all(&dir);
+    let zip = dir.join("TouchCursorMCP.zip");
+    let dl = std::process::Command::new("curl.exe")
+        .args(["-fsSL", "-o", zip.to_str().unwrap_or(""), &url])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    match dl {
+        Ok(o) if o.status.success() => {}
+        Ok(o) => {
+            msgbox(hwnd, &curl_err("ダウンロードに失敗しました", &o), MB_OK);
+            return;
+        }
+        Err(e) => {
+            msgbox(hwnd, &format!("curl.exe を起動できませんでした: {}", e), MB_OK);
+            return;
+        }
+    }
+    let ex = std::process::Command::new("tar.exe")
+        .args(["-xf", zip.to_str().unwrap_or(""), "-C", dir.to_str().unwrap_or("")])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+    if !matches!(ex, Ok(s) if s.success()) {
+        msgbox(hwnd, "展開に失敗しました", MB_OK);
+        return;
+    }
+    // 実行中でも差し替えられるよう、既存の exe はリネームで退ける
+    let mut placed = 0;
+    for name in ["TouchCursorMCP.exe", "mcp-call.exe"] {
+        let srcf = dir.join(name);
+        if !srcf.exists() {
+            continue;
+        }
+        let dst = settings_path().with_file_name(name);
+        if dst.exists() {
+            let old = dst.with_extension("old");
+            let _ = std::fs::remove_file(&old);
+            let _ = std::fs::rename(&dst, &old);
+        }
+        if std::fs::copy(&srcf, &dst).is_err() {
+            msgbox(hwnd, "exe の配置に失敗しました", MB_OK);
+            return;
+        }
+        placed += 1;
+    }
+    if placed == 0 {
+        msgbox(hwnd, "zip の中に exe が見つかりませんでした", MB_OK);
+        return;
+    }
+    msgbox(
+        hwnd,
+        &format!(
+            "TouchCursorMCP {} をインストールしました。\nパッドの MCP ボタンから起動できます。",
+            tag
+        ),
+        MB_OK,
+    );
+}
+
 fn check_update(hwnd: Hwnd) {
     tray_modify_icon(hwnd, state().icon_upd); // 確認中は青アイコン
     let current = env!("CARGO_PKG_VERSION");
@@ -2287,6 +2399,8 @@ const IDC_SHORTCUT_CHK: usize = 2011;
 const IDC_MOVE_KB: usize = 2012;
 const IDC_MOVE_HINT: usize = 2018;
 const IDC_FONT_BTN: usize = 2019;
+const IDC_MCP_INSTALL: usize = 2020;
+const IDC_MCP_STATUS: usize = 2021;
 const IDC_KB_SHOW: usize = 2013;
 const IDC_HINT_SHOW: usize = 2014;
 const IDC_HINT_TEXT: usize = 2015;
@@ -2391,7 +2505,7 @@ fn open_settings(main: Hwnd) {
         // 窓・部品・フォントを丸ごと拡大する
         let dpi_scale = GetDpiForSystem() as f32 / 96.0;
         let sc = |v: i32| (v as f32 * dpi_scale).round() as i32;
-        let (w, h) = (sc(520), sc(530));
+        let (w, h) = (sc(520), sc(592));
         let title = wide("TouchCursor 設定");
         let hwnd = CreateWindowExW(
             0,
@@ -2430,8 +2544,11 @@ fn open_settings(main: Hwnd) {
         make_control(hwnd, "BUTTON", "文字の色", 0, sc(16), sc(424), sc(110), sc(28), IDC_COLOR_BTN);
         let swatch = make_control(hwnd, "STATIC", "", 0, sc(134), sc(424), sc(36), sc(28), IDC_COLOR_SWATCH);
         make_control(hwnd, "BUTTON", "フォント", 0, sc(196), sc(424), sc(110), sc(28), IDC_FONT_BTN);
-        make_control(hwnd, "BUTTON", "保存", 0, sc(332), sc(460), sc(80), sc(32), IDC_SAVE);
-        make_control(hwnd, "BUTTON", "閉じる", 0, sc(420), sc(460), sc(80), sc(32), IDC_CLOSE_BTN);
+        make_control(hwnd, "STATIC", "MCP 連携（TouchCursorMCP）", 0, sc(16), sc(464), sc(460), sc(18), 0);
+        make_control(hwnd, "STATIC", "", 0, sc(16), sc(490), sc(300), sc(26), IDC_MCP_STATUS);
+        make_control(hwnd, "BUTTON", "インストール / 更新", 0, sc(332), sc(486), sc(168), sc(30), IDC_MCP_INSTALL);
+        make_control(hwnd, "BUTTON", "保存", 0, sc(332), sc(528), sc(80), sc(32), IDC_SAVE);
+        make_control(hwnd, "BUTTON", "閉じる", 0, sc(420), sc(528), sc(80), sc(32), IDC_CLOSE_BTN);
         let st = state();
         set_check(chk_shortcut, shortcut_path().exists());
         set_check(chk_autostart, st.autostart != Autostart::Off);
@@ -2444,6 +2561,7 @@ fn open_settings(main: Hwnd) {
         set_check(chk_kb_show, st.kb_show);
         set_check(chk_hint_show, st.hint_show);
         SetWindowTextW(edit_text, wide(&st.hint_text).as_ptr());
+        refresh_mcp_status(hwnd);
         let color_brush = CreateSolidBrush(swap_rb(st.hint_color));
         SETTINGS_UI = Some(SettingsUi {
             chk_shortcut,
@@ -2640,6 +2758,10 @@ unsafe extern "system" fn settings_wndproc(hwnd: Hwnd, msg: u32, w: usize, l: is
                     }
                 }
                 return 0;
+            }
+            if id == IDC_MCP_INSTALL {
+                install_mcp(hwnd);
+                refresh_mcp_status(hwnd);
             }
             if id == IDC_TASKBAR_SETTINGS {
                 // Windows 設定の「個人用設定 → タスク バー」を直接開く
