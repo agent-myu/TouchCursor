@@ -653,7 +653,6 @@ fn bootstrap() -> bool {
     let dir = install_dir();
     let target = dir.join("TouchCursor.exe");
     if cur.to_string_lossy().eq_ignore_ascii_case(&target.to_string_lossy()) {
-        let _ = std::fs::remove_file(dir.join("version.txt")); // 旧形式の残骸
         return false; // 配置先から起動された = 本体
     }
     let _ = std::fs::create_dir_all(&dir);
@@ -683,9 +682,8 @@ fn bootstrap() -> bool {
                     }
                 }
             }
-            // 配置した版を ini の version= に記録し、旧 version.txt は消す
+            // 配置した版を ini の version= に記録する
             set_ini_version(&dir, env!("CARGO_PKG_VERSION"));
-            let _ = std::fs::remove_file(dir.join("version.txt"));
         } else if old.exists() {
             let _ = std::fs::rename(&old, &target); // 失敗したら元に戻す
         }
