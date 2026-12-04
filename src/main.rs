@@ -79,6 +79,7 @@ const MENU_UPDATE: usize = 1003;
 const MENU_CALIB: usize = 1004;
 const MENU_SETTINGS: usize = 1005;
 const MENU_MCP_STOP: usize = 1006;
+const MENU_MCP_START: usize = 1007;
 
 const MB_OK: u32 = 0x0000_0000;
 const MB_OKCANCEL: u32 = 0x0000_0001;
@@ -1348,6 +1349,40 @@ fn kb_rect() -> Rect {
     btn_rect()
 }
 
+/// MCP ボタン (キーボードボタンの左隣)。押すとブリッジを起動するだけ。
+/// 範囲の選択や窓の制御はブリッジ側の窓で行う (TC 側は最小限)
+fn mcp_rect() -> Rect {
+    let kr = kb_rect();
+    let wa = work_area();
+    let mut left = kr.left - BTN_SIZE - 8;
+    if left < wa.left {
+        left = wa.left;
+    }
+    Rect {
+        left,
+        top: kr.top,
+        right: left + BTN_SIZE,
+        bottom: kr.top + BTN_SIZE,
+    }
+}
+
+/// TouchCursorMCP.exe を同じフォルダから起動する
+fn launch_mcp() {
+    let path = settings_path().with_file_name("TouchCursorMCP.exe");
+    if !path.exists() {
+        unsafe {
+            MessageBoxW(
+                0,
+                wide("TouchCursorMCP.exe が同じフォルダにありません。\nブリッジの exe を TouchCursor と同じ場所に置いてください。").as_ptr(),
+                wide("TouchCursor").as_ptr(),
+                0x40, // MB_ICONINFORMATION
+            );
+        }
+        return;
+    }
+    let _ = std::process::Command::new(&path).spawn();
+}
+
 // ---------- トレイアイコン ----------
 fn tray_data(hwnd: Hwnd) -> NotifyIconDataW {
     let mut tip = [0u16; 128];
@@ -1396,6 +1431,9 @@ fn tray_menu(hwnd: Hwnd) {
         if state().mcp_active {
             AppendMenuW(menu, 0, MENU_MCP_STOP, wide("MCPを終了").as_ptr());
             AppendMenuW(menu, 0x0800, 0, std::ptr::null());
+        } else {
+            AppendMenuW(menu, 0, MENU_MCP_START, wide("MCPを開始").as_ptr());
+            AppendMenuW(menu, 0x0800, 0, std::ptr::null());
         }
         AppendMenuW(menu, 0, MENU_CALIB, wide("キャリブレーション").as_ptr());
         AppendMenuW(menu, 0, MENU_SETTINGS, wide("設定").as_ptr());
@@ -1417,6 +1455,7 @@ fn tray_menu(hwnd: Hwnd) {
         );
         DestroyMenu(menu);
         match cmd as usize {
+            MENU_MCP_START => launch_mcp(),
             MENU_MCP_STOP => {
                 // フラグファイルを消す。ブリッジは消失を検知して終わる
                 let _ = std::fs::remove_file(settings_path().with_file_name("mcp-active"));
@@ -1586,6 +1625,14 @@ fn move_pointer(hwnd: Hwnd, msg: u32, x: f32, y: f32, now: u64) {
 }
 
 fn contact_down(hwnd: Hwnd, id: u32, x: f32, y: f32, now: u64) {
+    if state().mode == Mode::Pad {
+        // MCPボタン: ブリッジを起動する (範囲の選択はブリッジ側)
+        let mr = mcp_rect();
+        if x >= mr.left as f32 && x < mr.right as f32 && y >= mr.top as f32 && y < mr.bottom as f32 {
+            launch_mcp();
+            return;
+        }
+    }
     if state().mode == Mode::Pad && state().kb_show {
         // キーボードボタン: 仮想キーボードを開く。タッチキーボードは
         // オーバーレイより上に表示されるので、パッドは出したままでよい
@@ -1892,6 +1939,23 @@ fn render_overlay(hwnd: Hwnd) {
         let space = Rect { left: kr.left + 16, top: kr.top + 40, right: kr.right - 16, bottom: kr.top + 48 };
         FillRect(mem_dc, &space, kwhite);
         DeleteObject(kwhite);
+        }
+
+        // MCPボタン: 濃いグレー地に "MCP" の文字
+        {
+            let mr = mcp_rect();
+            let mgray = CreateSolidBrush(0x00404040);
+            FillRect(mem_dc, &mr, mgray);
+            DeleteObject(mgray);
+            SetBkMode(mem_dc, TRANSPARENT_BK);
+            SetTextColor(mem_dc, 0x00FFFFFF);
+            let mfont = CreateFontW(-(BTN_SIZE / 3), 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 3, 0, wide("Yu Gothic UI").as_ptr());
+            let old_mfont = SelectObject(mem_dc, mfont);
+            let mtext = wide("MCP");
+            let mut mrc = mr;
+            DrawTextW(mem_dc, mtext.as_ptr(), (mtext.len() - 1) as i32, &mut mrc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            SelectObject(mem_dc, old_mfont);
+            DeleteObject(mfont);
         }
 
         // 移動モード中は、対象の要素に枠を付けて案内を出す
