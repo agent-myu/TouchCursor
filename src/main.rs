@@ -502,6 +502,7 @@ fn save_settings() {
         hint_font_bold: st.hint_font_bold,
         hint_font_italic: st.hint_font_italic,
         mcp_version: st.mcp_version.clone(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
     };
     let _ = std::fs::write(settings_path(), touch_cursor::logic::settings_to_string(&s));
 }
@@ -624,6 +625,23 @@ fn shortcut_path() -> std::path::PathBuf {
     desktop_dir().join("TouchCursor.lnk")
 }
 
+/// ini の version= 行だけを書き換える (他の行はそのまま残す)
+fn set_ini_version(dir: &std::path::Path, ver: &str) {
+    let path = dir.join("TouchCursor.ini");
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut lines: Vec<&str> = text.lines().filter(|l| !l.starts_with("version=")).collect();
+    let owned;
+    if lines.is_empty() {
+        owned = format!("version={}", ver);
+        lines.push(&owned);
+        let _ = std::fs::write(&path, lines.join("\n") + "\n");
+        return;
+    }
+    let mut out = lines.join("\n");
+    out.push_str(&format!("\nversion={}\n", ver));
+    let _ = std::fs::write(&path, out);
+}
+
 /// 起動役: 配置先以外から起動されたら、自分を配置先
 /// (%LocalAppData%\TouchCursor) へ置いて配置先から起動し直す。
 /// true を返したら、このプロセスは役目を終えて終了する
@@ -635,13 +653,14 @@ fn bootstrap() -> bool {
     let dir = install_dir();
     let target = dir.join("TouchCursor.exe");
     if cur.to_string_lossy().eq_ignore_ascii_case(&target.to_string_lossy()) {
+        let _ = std::fs::remove_file(dir.join("version.txt")); // 旧形式の残骸
         return false; // 配置先から起動された = 本体
     }
     let _ = std::fs::create_dir_all(&dir);
     let my_ver = touch_cursor::logic::parse_version(env!("CARGO_PKG_VERSION"));
-    let ver_file = dir.join("version.txt");
-    let installed_ver = std::fs::read_to_string(&ver_file)
-        .map(|t| touch_cursor::logic::parse_version(t.trim()))
+    // 配置済みバージョンは ini の version= で管理する (専用ファイルは廃止)
+    let installed_ver = std::fs::read_to_string(dir.join("TouchCursor.ini"))
+        .map(|t| touch_cursor::logic::parse_version(&touch_cursor::logic::parse_settings(&t).version))
         .unwrap_or((0, 0, 0));
     if !target.exists() || my_ver > installed_ver {
         // 配置先が実行中でも入れ替えられるようリネーム方式で差し替える
@@ -651,7 +670,6 @@ fn bootstrap() -> bool {
             let _ = std::fs::rename(&target, &old);
         }
         if std::fs::copy(&cur, &target).is_ok() {
-            let _ = std::fs::write(&ver_file, env!("CARGO_PKG_VERSION"));
             // ini の引き継ぎ (配置先に無ければ、起動役の隣から移す)
             let dst_ini = dir.join("TouchCursor.ini");
             if !dst_ini.exists() {
@@ -665,6 +683,9 @@ fn bootstrap() -> bool {
                     }
                 }
             }
+            // 配置した版を ini の version= に記録し、旧 version.txt は消す
+            set_ini_version(&dir, env!("CARGO_PKG_VERSION"));
+            let _ = std::fs::remove_file(dir.join("version.txt"));
         } else if old.exists() {
             let _ = std::fs::rename(&old, &target); // 失敗したら元に戻す
         }
