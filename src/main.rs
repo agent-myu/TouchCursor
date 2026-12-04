@@ -470,6 +470,8 @@ fn load_settings() {
     st.hint_color = s.hint_color;
     st.kb_fx = s.kb_fx;
     st.kb_fy = s.kb_fy;
+    st.mcp_fx = s.mcp_fx;
+    st.mcp_fy = s.mcp_fy;
     st.hint_fx = s.hint_fx;
     st.hint_fy = s.hint_fy;
     st.hint_font_face = s.hint_font_face.clone();
@@ -495,6 +497,8 @@ fn save_settings() {
         hint_color: st.hint_color,
         kb_fx: st.kb_fx,
         kb_fy: st.kb_fy,
+        mcp_fx: st.mcp_fx,
+        mcp_fy: st.mcp_fy,
         hint_fx: st.hint_fx,
         hint_fy: st.hint_fy,
         hint_font_face: st.hint_font_face.clone(),
@@ -862,6 +866,8 @@ struct State {
     kb_fy: f32,
     hint_fx: f32,      // 説明文の位置 (作業領域比、負なら中央)
     hint_fy: f32,
+    mcp_fx: f32,       // MCPボタンの位置 (作業領域比、負ならキーボードボタンの左隣)
+    mcp_fy: f32,
     hint_font_face: String, // ヘルプのフォント名 (設定)
     hint_font_pt: u32,      // ヘルプのフォントサイズ pt (設定)
     hint_font_bold: bool,
@@ -870,7 +876,7 @@ struct State {
     mcp_prev_pad: bool, // MCP が始まる前にパッドが出ていたか
     mcp_child: Option<std::process::Child>, // 起動したブリッジ (終了監視と kill に使う)
     mcp_version: String, // インストールした TouchCursorMCP のタグ (空 = 未記録)
-    edit_target: u8,   // 移動中の要素 (0 なし, 1 キーボードボタン, 2 説明文)
+    edit_target: u8,   // 移動中の要素 (0 なし, 1 キーボードボタン, 2 説明文, 3 MCPボタン)
     move_last_x: f32,  // 移動モード中の直前の指位置
     move_last_y: f32,
     move_acc: f32,     // このタッチで動いた量 (タップ判定用)
@@ -1376,6 +1382,16 @@ fn kb_rect() -> Rect {
 /// MCP ボタン (キーボードボタンの左隣)。押すとブリッジを起動するだけ。
 /// 範囲の選択や窓の制御はブリッジ側の窓で行う (TC 側は最小限)
 fn mcp_rect() -> Rect {
+    let st = state();
+    if st.mcp_fx >= 0.0 {
+        let wa = work_area();
+        let (waw, wah) = (wa.right - wa.left, wa.bottom - wa.top);
+        let mut left = wa.left + (st.mcp_fx * waw as f32).round() as i32;
+        let mut top = wa.top + (st.mcp_fy * wah as f32).round() as i32;
+        left = left.clamp(wa.left, wa.right - BTN_SIZE);
+        top = top.clamp(wa.top, wa.bottom - BTN_SIZE);
+        return Rect { left, top, right: left + BTN_SIZE, bottom: top + BTN_SIZE };
+    }
     let kr = kb_rect();
     let wa = work_area();
     let mut left = kr.left - BTN_SIZE - 8;
@@ -1653,6 +1669,17 @@ fn move_pointer(hwnd: Hwnd, msg: u32, x: f32, y: f32, now: u64) {
                 let wa = work_area();
                 st.kb_fx = (st.kb_fx + dx * gain / (wa.right - wa.left) as f32).clamp(0.0, 1.0);
                 st.kb_fy = (st.kb_fy + dy * gain / (wa.bottom - wa.top) as f32).clamp(0.0, 1.0);
+            } else if st.edit_target == 3 {
+                // 未設定 (負) のままなら、今のアンカー位置を実数化してから動かす
+                if st.mcp_fx < 0.0 {
+                    let mr = mcp_rect();
+                    let wa0 = work_area();
+                    st.mcp_fx = (mr.left - wa0.left) as f32 / (wa0.right - wa0.left) as f32;
+                    st.mcp_fy = (mr.top - wa0.top) as f32 / (wa0.bottom - wa0.top) as f32;
+                }
+                let wa = work_area();
+                st.mcp_fx = (st.mcp_fx + dx * gain / (wa.right - wa.left) as f32).clamp(0.0, 1.0);
+                st.mcp_fy = (st.mcp_fy + dy * gain / (wa.bottom - wa.top) as f32).clamp(0.0, 1.0);
             } else {
                 // 中央寄せ (fx が負) のままなら、現在位置を実数化してから動かす
                 if st.hint_fx < 0.0 {
@@ -2027,6 +2054,9 @@ fn render_overlay(hwnd: Hwnd) {
             let brush = CreateSolidBrush(swap_rb(state().hint_color));
             if state().edit_target == 1 {
                 FrameRect(mem_dc, &kr, brush);
+            } else if state().edit_target == 3 {
+                let mr = mcp_rect();
+                FrameRect(mem_dc, &mr, brush);
             } else {
                 let hb = hint_box();
                 FrameRect(mem_dc, &hb, brush);
@@ -2035,6 +2065,8 @@ fn render_overlay(hwnd: Hwnd) {
             // 案内は薄い文字だと背景に埋もれるので、不透明な帯+白太字で出す
             let gtext = if state().edit_target == 1 {
                 "仮想キーボード呼び出しパッドを移動中: スワイプで移動、タップで決定"
+            } else if state().edit_target == 3 {
+                "MCPボタンを移動中: スワイプで移動、タップで決定"
             } else {
                 "ヘルプを移動中: スワイプで移動、タップで決定"
             };
@@ -2447,6 +2479,7 @@ const IDC_MOVE_HINT: usize = 2018;
 const IDC_FONT_BTN: usize = 2019;
 const IDC_MCP_INSTALL: usize = 2020;
 const IDC_MCP_STATUS: usize = 2021;
+const IDC_MOVE_MCP: usize = 2022;
 const IDC_KB_SHOW: usize = 2013;
 const IDC_HINT_SHOW: usize = 2014;
 const IDC_HINT_TEXT: usize = 2015;
@@ -2593,6 +2626,7 @@ fn open_settings(main: Hwnd) {
         make_control(hwnd, "STATIC", "MCP 連携（TouchCursorMCP）", 0, sc(16), sc(464), sc(460), sc(18), 0);
         make_control(hwnd, "STATIC", "", 0, sc(16), sc(490), sc(300), sc(26), IDC_MCP_STATUS);
         make_control(hwnd, "BUTTON", "インストール / 更新", 0, sc(332), sc(486), sc(168), sc(30), IDC_MCP_INSTALL);
+        make_control(hwnd, "BUTTON", "表示位置を調整", 0, sc(16), sc(524), sc(180), sc(30), IDC_MOVE_MCP);
         make_control(hwnd, "BUTTON", "保存", 0, sc(332), sc(528), sc(80), sc(32), IDC_SAVE);
         make_control(hwnd, "BUTTON", "閉じる", 0, sc(420), sc(528), sc(80), sc(32), IDC_CLOSE_BTN);
         let st = state();
@@ -2783,7 +2817,7 @@ unsafe extern "system" fn settings_wndproc(hwnd: Hwnd, msg: u32, w: usize, l: is
                 }
                 return 0;
             }
-            if id == IDC_MOVE_KB || id == IDC_MOVE_HINT {
+            if id == IDC_MOVE_KB || id == IDC_MOVE_HINT || id == IDC_MOVE_MCP {
                 // 編集中の項目を反映してから、対象の移動モードへ。
                 // 非表示の要素は移動と同時に表示をオンにする
                 settings_save(hwnd);
@@ -2791,6 +2825,8 @@ unsafe extern "system" fn settings_wndproc(hwnd: Hwnd, msg: u32, w: usize, l: is
                 if id == IDC_MOVE_KB {
                     state().kb_show = true;
                     state().edit_target = 1;
+                } else if id == IDC_MOVE_MCP {
+                    state().edit_target = 3;
                 } else {
                     state().hint_show = true;
                     state().edit_target = 2;
@@ -3427,6 +3463,8 @@ fn main() {
             hint_color: 0x00B0B0B0,
             kb_fx: 0.97,
             kb_fy: 0.93,
+            mcp_fx: -1.0,
+            mcp_fy: -1.0,
             hint_fx: -1.0,
             hint_fy: 1.0,
             hint_font_face: "Yu Gothic UI".to_string(),

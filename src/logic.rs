@@ -46,6 +46,9 @@ pub struct Settings {
     /// 説明文の位置 (作業領域に対する左上の比率。fx が負なら中央)
     pub hint_fx: f32,
     pub hint_fy: f32,
+    /// MCPボタンの位置 (作業領域比。fx が負ならキーボードボタンの左隣)
+    pub mcp_fx: f32,
+    pub mcp_fy: f32,
     /// ヘルプのフォント名
     pub hint_font_face: String,
     /// ヘルプのフォントサイズ (pt)
@@ -81,6 +84,8 @@ impl Default for Settings {
             kb_fy: 0.93,
             hint_fx: -1.0,
             hint_fy: 1.0,
+            mcp_fx: -1.0,
+            mcp_fy: -1.0,
             hint_font_face: "Yu Gothic UI".to_string(),
             hint_font_pt: 12,
             hint_font_bold: false,
@@ -172,6 +177,14 @@ pub fn parse_settings(text: &str) -> Settings {
                     }
                 }
             }
+            "mcp_pos" => {
+                if let Some((a, b)) = val.split_once(',') {
+                    if let (Ok(x), Ok(y)) = (a.parse(), b.parse()) {
+                        s.mcp_fx = x;
+                        s.mcp_fy = y;
+                    }
+                }
+            }
             "hint_pos" => {
                 if let Some((a, b)) = val.split_once(',') {
                     if let (Ok(x), Ok(y)) = (a.parse(), b.parse()) {
@@ -213,7 +226,7 @@ pub fn settings_to_string(s: &Settings) -> String {
         Autostart::Admin => "admin",
     };
     format!(
-        "arb_window_ms={}\nlongpress_ms={}\ngain={:.2}\ntap_max_move_px={:.0}\nautostart={}\nstart_pad={}\nshortcut={}\nkb_show={}\nhint_show={}\nhint_text={}\nhint_color={:06X}\nkb_pos={:.3},{:.3}\nhint_pos={:.3},{:.3}\nhint_font={}\nhint_font_pt={}\nhint_font_bold={}\nhint_font_italic={}\nmcp_version={}\nversion={}\n",
+        "arb_window_ms={}\nlongpress_ms={}\ngain={:.2}\ntap_max_move_px={:.0}\nautostart={}\nstart_pad={}\nshortcut={}\nkb_show={}\nhint_show={}\nhint_text={}\nhint_color={:06X}\nkb_pos={:.3},{:.3}\nhint_pos={:.3},{:.3}\nmcp_pos={:.3},{:.3}\nhint_font={}\nhint_font_pt={}\nhint_font_bold={}\nhint_font_italic={}\nmcp_version={}\nversion={}\n",
         s.arb_window_ms,
         s.longpress_ms,
         s.gain,
@@ -229,6 +242,8 @@ pub fn settings_to_string(s: &Settings) -> String {
         s.kb_fy,
         s.hint_fx,
         s.hint_fy,
+        s.mcp_fx,
+        s.mcp_fy,
         s.hint_font_face.replace(['\n', '\r'], " "),
         s.hint_font_pt,
         if s.hint_font_bold { 1 } else { 0 },
@@ -340,6 +355,8 @@ mod tests {
             kb_fy: 0.25,
             hint_fx: 0.1,
             hint_fy: 0.9,
+            mcp_fx: 0.3,
+            mcp_fy: 0.7,
             hint_font_face: "Meiryo UI".to_string(),
             hint_font_pt: 14,
             hint_font_bold: true,
