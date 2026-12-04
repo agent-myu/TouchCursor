@@ -476,6 +476,7 @@ fn load_settings() {
     st.hint_font_pt = s.hint_font_pt;
     st.hint_font_bold = s.hint_font_bold;
     st.hint_font_italic = s.hint_font_italic;
+    st.mcp_version = s.mcp_version.clone();
 }
 
 fn save_settings() {
@@ -500,6 +501,7 @@ fn save_settings() {
         hint_font_pt: st.hint_font_pt,
         hint_font_bold: st.hint_font_bold,
         hint_font_italic: st.hint_font_italic,
+        mcp_version: st.mcp_version.clone(),
     };
     let _ = std::fs::write(settings_path(), touch_cursor::logic::settings_to_string(&s));
 }
@@ -848,6 +850,7 @@ struct State {
     mcp_active: bool,  // TouchCursorMCP が操作中 (パッドは譲る)
     mcp_prev_pad: bool, // MCP が始まる前にパッドが出ていたか
     mcp_child: Option<std::process::Child>, // 起動したブリッジ (終了監視と kill に使う)
+    mcp_version: String, // インストールした TouchCursorMCP のタグ (空 = 未記録)
     edit_target: u8,   // 移動中の要素 (0 なし, 1 キーボードボタン, 2 説明文)
     move_last_x: f32,  // 移動モード中の直前の指位置
     move_last_y: f32,
@@ -2084,15 +2087,17 @@ fn curl_err(prefix: &str, out: &std::process::Output) -> String {
 
 /// MCP ブリッジの状態表示 (exe があるかどうかだけを見る)
 fn refresh_mcp_status(settings_hwnd: Hwnd) {
-    let text = if settings_path().with_file_name("TouchCursorMCP.exe").exists() {
-        "状態：インストール済み"
+    let text = if !settings_path().with_file_name("TouchCursorMCP.exe").exists() {
+        "状態：未インストール".to_string()
+    } else if state().mcp_version.is_empty() {
+        "状態：インストール済み".to_string()
     } else {
-        "状態：未インストール"
+        format!("状態：インストール済み ({})", state().mcp_version)
     };
     unsafe {
         let h = GetDlgItem(settings_hwnd, IDC_MCP_STATUS as i32);
         if h != 0 {
-            SetWindowTextW(h, wide(text).as_ptr());
+            SetWindowTextW(h, wide(&text).as_ptr());
         }
     }
 }
@@ -2129,6 +2134,26 @@ fn install_mcp(hwnd: Hwnd) {
             return;
         }
     };
+    // 記録済みの版と比較する (自前アップデートと同じ流儀)
+    let installed = if settings_path().with_file_name("TouchCursorMCP.exe").exists() {
+        state().mcp_version.clone()
+    } else {
+        String::new()
+    };
+    if !installed.is_empty() {
+        if parse_version(&tag) <= parse_version(&installed) {
+            msgbox(hwnd, &format!("TouchCursorMCP は最新版です ({})", installed), MB_OK);
+            return;
+        }
+        if msgbox(
+            hwnd,
+            &format!("新しいバージョン {} があります（現在 {}）。更新しますか？", tag, installed),
+            MB_OKCANCEL,
+        ) != IDOK
+        {
+            return;
+        }
+    }
     let url = format!(
         "https://github.com/agent-myu/TouchCursorMCP/releases/download/{}/TouchCursorMCP.zip",
         tag
@@ -2183,6 +2208,8 @@ fn install_mcp(hwnd: Hwnd) {
         msgbox(hwnd, "zip の中に exe が見つかりませんでした", MB_OK);
         return;
     }
+    state().mcp_version = tag.clone();
+    save_settings();
     msgbox(
         hwnd,
         &format!(
@@ -3390,6 +3417,7 @@ fn main() {
             mcp_active: false,
             mcp_prev_pad: false,
             mcp_child: None,
+            mcp_version: String::new(),
             edit_target: 0,
             move_last_x: 0.0,
             move_last_y: 0.0,

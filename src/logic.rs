@@ -54,6 +54,8 @@ pub struct Settings {
     pub hint_font_bold: bool,
     /// ヘルプを斜体にするか
     pub hint_font_italic: bool,
+    /// インストールした TouchCursorMCP のタグ (空 = 未記録)
+    pub mcp_version: String,
 }
 
 /// 説明文の既定文言
@@ -81,6 +83,7 @@ impl Default for Settings {
             hint_font_pt: 12,
             hint_font_bold: false,
             hint_font_italic: false,
+            mcp_version: String::new(),
         }
     }
 }
@@ -142,6 +145,9 @@ pub fn parse_settings(text: &str) -> Settings {
             "hint_show" => {
                 s.hint_show = val == "1";
             }
+            "mcp_version" => {
+                s.mcp_version = val.to_string();
+            }
             "hint_text" => {
                 if !val.is_empty() {
                     s.hint_text = val.to_string();
@@ -201,7 +207,7 @@ pub fn settings_to_string(s: &Settings) -> String {
         Autostart::Admin => "admin",
     };
     format!(
-        "arb_window_ms={}\nlongpress_ms={}\ngain={:.2}\ntap_max_move_px={:.0}\nautostart={}\nstart_pad={}\nshortcut={}\nkb_show={}\nhint_show={}\nhint_text={}\nhint_color={:06X}\nkb_pos={:.3},{:.3}\nhint_pos={:.3},{:.3}\nhint_font={}\nhint_font_pt={}\nhint_font_bold={}\nhint_font_italic={}\n",
+        "arb_window_ms={}\nlongpress_ms={}\ngain={:.2}\ntap_max_move_px={:.0}\nautostart={}\nstart_pad={}\nshortcut={}\nkb_show={}\nhint_show={}\nhint_text={}\nhint_color={:06X}\nkb_pos={:.3},{:.3}\nhint_pos={:.3},{:.3}\nhint_font={}\nhint_font_pt={}\nhint_font_bold={}\nhint_font_italic={}\nmcp_version={}\n",
         s.arb_window_ms,
         s.longpress_ms,
         s.gain,
@@ -220,7 +226,8 @@ pub fn settings_to_string(s: &Settings) -> String {
         s.hint_font_face.replace(['\n', '\r'], " "),
         s.hint_font_pt,
         if s.hint_font_bold { 1 } else { 0 },
-        if s.hint_font_italic { 1 } else { 0 }
+        if s.hint_font_italic { 1 } else { 0 },
+        s.mcp_version.replace(['\n', '\r'], " ")
     )
 }
 
@@ -330,6 +337,7 @@ mod tests {
             hint_font_pt: 14,
             hint_font_bold: true,
             hint_font_italic: true,
+            mcp_version: "v0.1.6".to_string(),
         };
         assert_eq!(parse_settings(&settings_to_string(&s)), s);
     }
