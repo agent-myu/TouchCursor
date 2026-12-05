@@ -38,6 +38,8 @@ pub struct Settings {
     pub hint_show: bool,
     /// MCPボタンを表示するか
     pub mcp_show: bool,
+    /// TC の起動時に TouchCursorMCP を自動で起動するか (既定オフ)
+    pub mcp_autostart: bool,
     /// 説明文の文言
     pub hint_text: String,
     /// 説明文の色 (0xRRGGBB)
@@ -81,6 +83,7 @@ impl Default for Settings {
             kb_show: true,
             hint_show: true,
             mcp_show: true,
+            mcp_autostart: false,
             hint_text: DEFAULT_HINT_TEXT.to_string(),
             hint_color: 0x00B0B0B0,
             kb_fx: 0.97,
@@ -159,6 +162,9 @@ pub fn parse_settings(text: &str) -> Settings {
             "mcp_show" => {
                 s.mcp_show = val == "1";
             }
+            "mcp_autostart" => {
+                s.mcp_autostart = val == "1";
+            }
             "version" => {
                 s.version = val.to_string();
             }
@@ -232,7 +238,7 @@ pub fn settings_to_string(s: &Settings) -> String {
         Autostart::Admin => "admin",
     };
     format!(
-        "arb_window_ms={}\nlongpress_ms={}\ngain={:.2}\ntap_max_move_px={:.0}\nautostart={}\nstart_pad={}\nshortcut={}\nkb_show={}\nhint_show={}\nmcp_show={}\nhint_text={}\nhint_color={:06X}\nkb_pos={:.3},{:.3}\nhint_pos={:.3},{:.3}\nmcp_pos={:.3},{:.3}\nhint_font={}\nhint_font_pt={}\nhint_font_bold={}\nhint_font_italic={}\nmcp_version={}\nversion={}\n",
+        "arb_window_ms={}\nlongpress_ms={}\ngain={:.2}\ntap_max_move_px={:.0}\nautostart={}\nstart_pad={}\nshortcut={}\nkb_show={}\nhint_show={}\nmcp_show={}\nmcp_autostart={}\nhint_text={}\nhint_color={:06X}\nkb_pos={:.3},{:.3}\nhint_pos={:.3},{:.3}\nmcp_pos={:.3},{:.3}\nhint_font={}\nhint_font_pt={}\nhint_font_bold={}\nhint_font_italic={}\nmcp_version={}\nversion={}\n",
         s.arb_window_ms,
         s.longpress_ms,
         s.gain,
@@ -243,6 +249,7 @@ pub fn settings_to_string(s: &Settings) -> String {
         if s.kb_show { 1 } else { 0 },
         if s.hint_show { 1 } else { 0 },
         if s.mcp_show { 1 } else { 0 },
+        if s.mcp_autostart { 1 } else { 0 },
         s.hint_text.replace(['\n', '\r'], " "),
         s.hint_color,
         s.kb_fx,
@@ -357,6 +364,7 @@ mod tests {
             kb_show: false,
             hint_show: false,
             mcp_show: false,
+            mcp_autostart: true,
             hint_text: "テスト文言".to_string(),
             hint_color: 0x00112233,
             kb_fx: 0.5,
@@ -385,6 +393,14 @@ mod tests {
         assert!(parse_settings("start_pad=1\n").start_pad);
         assert!(!parse_settings("start_pad=0\n").start_pad);
         assert!(!parse_settings("").start_pad);
+    }
+
+    #[test]
+    fn parse_mcp_autostart() {
+        assert!(parse_settings("mcp_autostart=1\n").mcp_autostart);
+        assert!(!parse_settings("mcp_autostart=0\n").mcp_autostart);
+        // 既定はオフ (勝手にブリッジを起動しない)
+        assert!(!parse_settings("").mcp_autostart);
     }
 
     #[test]

@@ -465,6 +465,7 @@ fn load_settings() {
     st.start_pad = s.start_pad;
     st.shortcut = s.shortcut;
     st.mcp_show = s.mcp_show;
+    st.mcp_autostart = s.mcp_autostart;
     st.kb_show = s.kb_show;
     st.hint_show = s.hint_show;
     st.hint_text = s.hint_text.clone();
@@ -493,6 +494,7 @@ fn save_settings() {
         start_pad: st.start_pad,
         shortcut: st.shortcut,
         mcp_show: st.mcp_show,
+        mcp_autostart: st.mcp_autostart,
         kb_show: st.kb_show,
         hint_show: st.hint_show,
         hint_text: st.hint_text.clone(),
@@ -863,6 +865,7 @@ struct State {
     kb_show: bool,     // 仮想キーボードボタンを表示するか (設定)
     hint_show: bool,   // 説明文を表示するか (設定)
     mcp_show: bool,    // MCPボタンを表示するか (設定)
+    mcp_autostart: bool, // TC の起動時にブリッジを起動するか (設定)
     hint_text: String, // 説明文の文言 (設定)
     hint_color: u32,   // 説明文の色 0xRRGGBB (設定)
     kb_fx: f32,        // キーボードボタンの位置 (作業領域比)
@@ -2607,6 +2610,8 @@ const IDC_FONT_BTN: usize = 2019;
 const IDC_MCP_INSTALL: usize = 2020;
 const IDC_MCP_STATUS: usize = 2021;
 const IDC_MCP_RESTART: usize = 2024;
+const IDC_MCP_AUTOSTART: usize = 2025;
+const IDC_UPDATE_CHECK: usize = 2026;
 const IDC_MOVE_MCP: usize = 2022;
 const IDC_MCP_SHOW: usize = 2023;
 const IDC_SETTINGS_TAB: usize = 2030;
@@ -2654,6 +2659,7 @@ struct SettingsUi {
     radio_user: Hwnd,
     radio_admin: Hwnd,
     chk_startpad: Hwnd,
+    chk_mcp_autostart: Hwnd,
     font: isize,
 }
 static mut SETTINGS_UI: Option<SettingsUi> = None;
@@ -2769,7 +2775,7 @@ fn open_settings(main: Hwnd) {
         // 窓・部品・フォントを丸ごと拡大する
         let dpi_scale = GetDpiForSystem() as f32 / 96.0;
         let sc = |v: i32| (v as f32 * dpi_scale).round() as i32;
-        let (w, h) = (sc(520), sc(450));
+        let (w, h) = (sc(520), sc(480));
         // ワークエリアの中央に出し、端を超える場合は内側へ寄せる
         let mut wa = Rect::default();
         SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut wa as *mut Rect as *mut c_void, 0);
@@ -2834,11 +2840,14 @@ fn open_settings(main: Hwnd) {
         let chk_startpad = make_control(hwnd, "BUTTON", "アプリ起動時にパッドを有効にする", BS_AUTOCHECKBOX, sc(16), sc(cy + 148), sc(460), sc(24), IDC_STARTPAD);
         basic.push(chk_startpad);
         basic.push(make_control(hwnd, "BUTTON", "Windows のタスクバー設定を開く", 0, sc(16), sc(cy + 178), sc(300), sc(30), IDC_TASKBAR_SETTINGS));
+        basic.push(make_control(hwnd, "BUTTON", "アップデートを確認", 0, sc(332), sc(cy + 178), sc(168), sc(30), IDC_UPDATE_CHECK));
         basic.push(make_control(hwnd, "STATIC", "MCP 連携", 0, sc(16), sc(cy + 222), sc(460), sc(18), 0));
         basic.push(make_control(hwnd, "STATIC", "", 0, sc(16), sc(cy + 248), sc(300), sc(26), IDC_MCP_STATUS));
         basic.push(make_control(hwnd, "BUTTON", "インストール / 更新", 0, sc(332), sc(cy + 244), sc(168), sc(30), IDC_MCP_INSTALL));
         basic.push(make_control(hwnd, "STATIC", "ブリッジを起動し直します", 0, sc(16), sc(cy + 286), sc(300), sc(26), 0));
         basic.push(make_control(hwnd, "BUTTON", "MCP を再起動", 0, sc(332), sc(cy + 282), sc(168), sc(30), IDC_MCP_RESTART));
+        let chk_mcp_autostart = make_control(hwnd, "BUTTON", "TC の起動時に MCP を起動する", BS_AUTOCHECKBOX, sc(16), sc(cy + 318), sc(460), sc(24), IDC_MCP_AUTOSTART);
+        basic.push(chk_mcp_autostart);
         // --- パッドタブ ---
         let chk_kb_show = make_control(hwnd, "BUTTON", "仮想キーボード呼び出しパッドを表示する", BS_AUTOCHECKBOX, sc(16), sc(cy), sc(484), sc(24), IDC_KB_SHOW);
         pad.push(chk_kb_show);
@@ -2857,14 +2866,15 @@ fn open_settings(main: Hwnd) {
         pad.push(chk_mcp_show);
         pad.push(make_control(hwnd, "BUTTON", "表示位置を調整", 0, sc(36), sc(cy + 242), sc(180), sc(28), IDC_MOVE_MCP));
         // --- タブ外 (下部固定) ---
-        let btn_save = make_control(hwnd, "BUTTON", "保存", 0, sc(332), sc(374), sc(80), sc(32), IDC_SAVE);
-        let btn_close = make_control(hwnd, "BUTTON", "閉じる", 0, sc(420), sc(374), sc(80), sc(32), IDC_CLOSE_BTN);
+        let btn_save = make_control(hwnd, "BUTTON", "保存", 0, sc(332), sc(404), sc(80), sc(32), IDC_SAVE);
+        let btn_close = make_control(hwnd, "BUTTON", "閉じる", 0, sc(420), sc(404), sc(80), sc(32), IDC_CLOSE_BTN);
         let st = state();
         set_check(chk_shortcut, shortcut_path().exists());
         set_check(chk_autostart, st.autostart != Autostart::Off);
         set_check(radio_user, st.autostart != Autostart::Admin);
         set_check(radio_admin, st.autostart == Autostart::Admin);
         set_check(chk_startpad, st.start_pad);
+        set_check(chk_mcp_autostart, st.mcp_autostart);
         let radios_on = st.autostart != Autostart::Off;
         EnableWindow(radio_user, radios_on as i32);
         EnableWindow(radio_admin, radios_on as i32);
@@ -2902,6 +2912,7 @@ fn open_settings(main: Hwnd) {
             radio_user,
             radio_admin,
             chk_startpad,
+            chk_mcp_autostart,
             font: UI_FONT,
         });
         settings_apply_theme(hwnd);
@@ -2922,6 +2933,7 @@ fn settings_save(hwnd: Hwnd) {
         Autostart::User
     };
     let start_pad = get_check(ui.chk_startpad);
+    let mcp_autostart = get_check(ui.chk_mcp_autostart);
     let want_shortcut = get_check(ui.chk_shortcut);
     let kb_show = get_check(ui.chk_kb_show);
     let hint_show = get_check(ui.chk_hint_show);
@@ -2960,6 +2972,7 @@ fn settings_save(hwnd: Hwnd) {
     let st = state();
     st.autostart = target;
     st.start_pad = start_pad;
+    st.mcp_autostart = mcp_autostart;
     st.shortcut = want_shortcut;
     st.kb_show = kb_show;
     st.hint_show = hint_show;
@@ -3147,6 +3160,15 @@ unsafe extern "system" fn settings_wndproc(hwnd: Hwnd, msg: u32, w: usize, l: is
                 let main = unsafe { SETTINGS_MAIN };
                 if main != 0 {
                     restart_mcp(main, hwnd);
+                }
+            }
+            if id == IDC_UPDATE_CHECK {
+                // トレイの「アップデートを確認」と同じ自前更新の流れ。
+                // check_update はトレイアイコンの付け替えと終了まで
+                // 本体窓を前提にするので、渡すのは設定窓でなく本体窓
+                let main = unsafe { SETTINGS_MAIN };
+                if main != 0 {
+                    check_update(main);
                 }
             }
             if id == IDC_TASKBAR_SETTINGS {
@@ -3767,6 +3789,7 @@ fn main() {
             kb_show: true,
             hint_show: true,
             mcp_show: true,
+            mcp_autostart: false,
             hint_text: touch_cursor::logic::DEFAULT_HINT_TEXT.to_string(),
             hint_color: 0x00B0B0B0,
             kb_fx: 0.97,
@@ -3834,6 +3857,13 @@ fn main() {
         // ときだけ最初から出す
         if state().start_pad {
             set_mode(hwnd, Mode::Pad);
+        }
+        // 起動時に MCP も起動する (設定 mcp_autostart がオンのときだけ)。
+        // パッドの MCP ボタンと同じ起動経路 (launch_mcp) を使う。
+        // start_pad の後なので、パッドが出ていれば enter_mcp が
+        // mcp_prev_pad に控えて譲り、ブリッジが終わればパッドが戻る
+        if state().mcp_autostart {
+            launch_mcp(hwnd);
         }
         // 初回起動 (TouchCursor.ini が無い) はキャリブレーションを
         // 自動で開く。「保存して閉じる」で ini ができれば次回は出ない
