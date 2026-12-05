@@ -1482,6 +1482,31 @@ fn stop_mcp(hwnd: Hwnd) {
     exit_mcp(hwnd);
 }
 
+/// ブリッジを再起動する (設定画面の「MCP を再起動」用)。
+/// 動いていれば通常の停止経路で落としてから、通常の起動経路で
+/// 上げ直す。止まっていれば起動だけする。落とすのは自分が起動
+/// した子プロセスだけ (stop_mcp が保持分しか触らない)。
+/// ブリッジ側の「前回の範囲で共有を開始する」が入っていれば、
+/// 再起動だけで共有まで戻るのが狙い
+fn restart_mcp(main: Hwnd, settings_hwnd: Hwnd) {
+    let was_active = state().mcp_active;
+    stop_mcp(main);
+    launch_mcp(main);
+    if state().mcp_active {
+        let text = if was_active {
+            "状態：再起動しました"
+        } else {
+            "状態：起動しました"
+        };
+        unsafe {
+            let h = GetDlgItem(settings_hwnd, IDC_MCP_STATUS as i32);
+            if h != 0 {
+                SetWindowTextW(h, wide(text).as_ptr());
+            }
+        }
+    }
+}
+
 /// タイマから子プロセスの終了を見張る
 fn watch_mcp(hwnd: Hwnd) {
     let st = state();
@@ -2581,6 +2606,7 @@ const IDC_MOVE_HINT: usize = 2018;
 const IDC_FONT_BTN: usize = 2019;
 const IDC_MCP_INSTALL: usize = 2020;
 const IDC_MCP_STATUS: usize = 2021;
+const IDC_MCP_RESTART: usize = 2024;
 const IDC_MOVE_MCP: usize = 2022;
 const IDC_MCP_SHOW: usize = 2023;
 const IDC_SETTINGS_TAB: usize = 2030;
@@ -2743,7 +2769,7 @@ fn open_settings(main: Hwnd) {
         // 窓・部品・フォントを丸ごと拡大する
         let dpi_scale = GetDpiForSystem() as f32 / 96.0;
         let sc = |v: i32| (v as f32 * dpi_scale).round() as i32;
-        let (w, h) = (sc(520), sc(412));
+        let (w, h) = (sc(520), sc(450));
         // ワークエリアの中央に出し、端を超える場合は内側へ寄せる
         let mut wa = Rect::default();
         SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut wa as *mut Rect as *mut c_void, 0);
@@ -2811,6 +2837,8 @@ fn open_settings(main: Hwnd) {
         basic.push(make_control(hwnd, "STATIC", "MCP 連携", 0, sc(16), sc(cy + 222), sc(460), sc(18), 0));
         basic.push(make_control(hwnd, "STATIC", "", 0, sc(16), sc(cy + 248), sc(300), sc(26), IDC_MCP_STATUS));
         basic.push(make_control(hwnd, "BUTTON", "インストール / 更新", 0, sc(332), sc(cy + 244), sc(168), sc(30), IDC_MCP_INSTALL));
+        basic.push(make_control(hwnd, "STATIC", "ブリッジを起動し直します", 0, sc(16), sc(cy + 286), sc(300), sc(26), 0));
+        basic.push(make_control(hwnd, "BUTTON", "MCP を再起動", 0, sc(332), sc(cy + 282), sc(168), sc(30), IDC_MCP_RESTART));
         // --- パッドタブ ---
         let chk_kb_show = make_control(hwnd, "BUTTON", "仮想キーボード呼び出しパッドを表示する", BS_AUTOCHECKBOX, sc(16), sc(cy), sc(484), sc(24), IDC_KB_SHOW);
         pad.push(chk_kb_show);
@@ -2829,8 +2857,8 @@ fn open_settings(main: Hwnd) {
         pad.push(chk_mcp_show);
         pad.push(make_control(hwnd, "BUTTON", "表示位置を調整", 0, sc(36), sc(cy + 242), sc(180), sc(28), IDC_MOVE_MCP));
         // --- タブ外 (下部固定) ---
-        let btn_save = make_control(hwnd, "BUTTON", "保存", 0, sc(332), sc(336), sc(80), sc(32), IDC_SAVE);
-        let btn_close = make_control(hwnd, "BUTTON", "閉じる", 0, sc(420), sc(336), sc(80), sc(32), IDC_CLOSE_BTN);
+        let btn_save = make_control(hwnd, "BUTTON", "保存", 0, sc(332), sc(374), sc(80), sc(32), IDC_SAVE);
+        let btn_close = make_control(hwnd, "BUTTON", "閉じる", 0, sc(420), sc(374), sc(80), sc(32), IDC_CLOSE_BTN);
         let st = state();
         set_check(chk_shortcut, shortcut_path().exists());
         set_check(chk_autostart, st.autostart != Autostart::Off);
@@ -3114,6 +3142,12 @@ unsafe extern "system" fn settings_wndproc(hwnd: Hwnd, msg: u32, w: usize, l: is
             if id == IDC_MCP_INSTALL {
                 install_mcp(hwnd);
                 refresh_mcp_status(hwnd);
+            }
+            if id == IDC_MCP_RESTART {
+                let main = unsafe { SETTINGS_MAIN };
+                if main != 0 {
+                    restart_mcp(main, hwnd);
+                }
             }
             if id == IDC_TASKBAR_SETTINGS {
                 // Windows 設定の「個人用設定 → タスク バー」を直接開く
