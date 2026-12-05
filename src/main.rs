@@ -2780,7 +2780,7 @@ fn open_settings(main: Hwnd) {
         // 窓・部品・フォントを丸ごと拡大する
         let dpi_scale = GetDpiForSystem() as f32 / 96.0;
         let sc = |v: i32| (v as f32 * dpi_scale).round() as i32;
-        let (w, h) = (sc(520), sc(368));
+        let (w, h) = (sc(520), sc(414));
         // ワークエリアの中央に出し、端を超える場合は内側へ寄せる
         let mut wa = Rect::default();
         SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut wa as *mut Rect as *mut c_void, 0);
@@ -2861,9 +2861,13 @@ fn open_settings(main: Hwnd) {
         let swatch = make_control(hwnd, "STATIC", "", 0, sc(134), sc(cy + 172), sc(36), sc(28), IDC_COLOR_SWATCH);
         pad.push(swatch);
         pad.push(make_control(hwnd, "BUTTON", "フォント", 0, sc(196), sc(cy + 172), sc(110), sc(28), IDC_FONT_BTN));
+        // MCP ボタンはパッドの要素 (キーボードボタン・ヘルプと同列) なので、
+        // その設定は MCP タブではなくパッドタブの3番目のグループに置く
+        let chk_mcp_show = make_control(hwnd, "BUTTON", "MCP呼び出しパッドを表示する", BS_AUTOCHECKBOX, sc(16), sc(cy + 212), sc(484), sc(24), IDC_MCP_SHOW);
+        pad.push(chk_mcp_show);
+        pad.push(make_control(hwnd, "BUTTON", "表示位置を調整", 0, sc(36), sc(cy + 242), sc(180), sc(28), IDC_MOVE_MCP));
         // --- MCPタブ ---
-        // 連携 (旧・基本タブの「MCP 連携」欄) とパッドの MCP ボタン
-        // (旧・パッドタブの MCP グループ) をこのタブに集約する
+        // ブリッジ連携の設定だけをこのタブに集約する
         mcp.push(make_control(hwnd, "STATIC", "MCP 連携", 0, sc(16), sc(cy), sc(460), sc(18), 0));
         mcp.push(make_control(hwnd, "STATIC", "", 0, sc(16), sc(cy + 26), sc(300), sc(26), IDC_MCP_STATUS));
         mcp.push(make_control(hwnd, "BUTTON", "インストール / 更新", 0, sc(332), sc(cy + 22), sc(168), sc(30), IDC_MCP_INSTALL));
@@ -2871,13 +2875,9 @@ fn open_settings(main: Hwnd) {
         mcp.push(make_control(hwnd, "BUTTON", "MCP を再起動", 0, sc(332), sc(cy + 60), sc(168), sc(30), IDC_MCP_RESTART));
         let chk_mcp_autostart = make_control(hwnd, "BUTTON", "TC の起動時に MCP を起動する", BS_AUTOCHECKBOX, sc(16), sc(cy + 100), sc(460), sc(24), IDC_MCP_AUTOSTART);
         mcp.push(chk_mcp_autostart);
-        mcp.push(make_control(hwnd, "STATIC", "MCP ボタン", 0, sc(16), sc(cy + 140), sc(460), sc(18), 0));
-        let chk_mcp_show = make_control(hwnd, "BUTTON", "MCP呼び出しパッドを表示する", BS_AUTOCHECKBOX, sc(16), sc(cy + 166), sc(484), sc(24), IDC_MCP_SHOW);
-        mcp.push(chk_mcp_show);
-        mcp.push(make_control(hwnd, "BUTTON", "表示位置を調整", 0, sc(36), sc(cy + 196), sc(180), sc(28), IDC_MOVE_MCP));
         // --- タブ外 (下部固定) ---
-        let btn_save = make_control(hwnd, "BUTTON", "保存", 0, sc(332), sc(296), sc(80), sc(32), IDC_SAVE);
-        let btn_close = make_control(hwnd, "BUTTON", "閉じる", 0, sc(420), sc(296), sc(80), sc(32), IDC_CLOSE_BTN);
+        let btn_save = make_control(hwnd, "BUTTON", "保存", 0, sc(332), sc(342), sc(80), sc(32), IDC_SAVE);
+        let btn_close = make_control(hwnd, "BUTTON", "閉じる", 0, sc(420), sc(342), sc(80), sc(32), IDC_CLOSE_BTN);
         let st = state();
         set_check(chk_shortcut, shortcut_path().exists());
         set_check(chk_autostart, st.autostart != Autostart::Off);
