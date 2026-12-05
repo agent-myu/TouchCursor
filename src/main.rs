@@ -2637,6 +2637,7 @@ struct SettingsUi {
     tab: Hwnd,
     basic: Vec<Hwnd>,
     pad: Vec<Hwnd>,
+    mcp: Vec<Hwnd>,
     btn_save: Hwnd,
     btn_close: Hwnd,
     dark: bool,
@@ -2725,6 +2726,7 @@ fn settings_apply_theme(hwnd: Hwnd) {
             all.push(ui.tab);
             all.extend_from_slice(&ui.basic);
             all.extend_from_slice(&ui.pad);
+            all.extend_from_slice(&ui.mcp);
             all.push(ui.btn_save);
             all.push(ui.btn_close);
             for h in all {
@@ -2736,8 +2738,8 @@ fn settings_apply_theme(hwnd: Hwnd) {
     }
 }
 
-/// タブの出し分け (idx: 0 = 基本, 1 = パッド)。隠れた側のコントロールも
-/// 値は保持されるので、保存は従来どおり全項目を読む
+/// タブの出し分け (idx: 0 = 基本, 1 = パッド, 2 = MCP)。隠れた側の
+/// コントロールも値は保持されるので、保存は従来どおり全項目を読む
 fn settings_show_tab(idx: usize) {
     if let Some(ui) = unsafe { SETTINGS_UI.as_ref() } {
         for &h in &ui.basic {
@@ -2745,6 +2747,9 @@ fn settings_show_tab(idx: usize) {
         }
         for &h in &ui.pad {
             unsafe { ShowWindow(h, if idx == 1 { SW_SHOW } else { SW_HIDE }) };
+        }
+        for &h in &ui.mcp {
+            unsafe { ShowWindow(h, if idx == 2 { SW_SHOW } else { SW_HIDE }) };
         }
     }
 }
@@ -2775,7 +2780,7 @@ fn open_settings(main: Hwnd) {
         // 窓・部品・フォントを丸ごと拡大する
         let dpi_scale = GetDpiForSystem() as f32 / 96.0;
         let sc = |v: i32| (v as f32 * dpi_scale).round() as i32;
-        let (w, h) = (sc(520), sc(480));
+        let (w, h) = (sc(520), sc(368));
         // ワークエリアの中央に出し、端を超える場合は内側へ寄せる
         let mut wa = Rect::default();
         SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut wa as *mut Rect as *mut c_void, 0);
@@ -2819,7 +2824,7 @@ fn open_settings(main: Hwnd) {
         // 避け、背景を窓の単一色で統一するため)
         InitCommonControlsEx(&InitCommonControlsExArg { size: std::mem::size_of::<InitCommonControlsExArg>() as u32, icc: ICC_TAB_CLASSES });
         let tab = make_control(hwnd, "SysTabControl32", "", 0, sc(8), sc(8), sc(488), sc(34), IDC_SETTINGS_TAB);
-        for (i, label) in ["基本", "パッド"].iter().enumerate() {
+        for (i, label) in ["基本", "パッド", "MCP"].iter().enumerate() {
             let text = wide(label);
             let item = TcItemW { mask: TCIF_TEXT, state: 0, state_mask: 0, text: text.as_ptr() as *mut u16, cch_text_max: 0, image: -1, lparam: 0 };
             SendMessageW(tab, TCM_INSERTITEMW, i, &item as *const TcItemW as isize);
@@ -2827,6 +2832,7 @@ fn open_settings(main: Hwnd) {
         let cy = 48; // タブの帯の下が中身の原点
         let mut basic: Vec<Hwnd> = Vec::new();
         let mut pad: Vec<Hwnd> = Vec::new();
+        let mut mcp: Vec<Hwnd> = Vec::new();
         // --- 基本タブ ---
         let chk_shortcut = make_control(hwnd, "BUTTON", "デスクトップにショートカットを作成する", BS_AUTOCHECKBOX, sc(16), sc(cy), sc(460), sc(24), IDC_SHORTCUT_CHK);
         basic.push(chk_shortcut);
@@ -2841,13 +2847,6 @@ fn open_settings(main: Hwnd) {
         basic.push(chk_startpad);
         basic.push(make_control(hwnd, "BUTTON", "Windows のタスクバー設定を開く", 0, sc(16), sc(cy + 178), sc(300), sc(30), IDC_TASKBAR_SETTINGS));
         basic.push(make_control(hwnd, "BUTTON", "アップデートを確認", 0, sc(332), sc(cy + 178), sc(168), sc(30), IDC_UPDATE_CHECK));
-        basic.push(make_control(hwnd, "STATIC", "MCP 連携", 0, sc(16), sc(cy + 222), sc(460), sc(18), 0));
-        basic.push(make_control(hwnd, "STATIC", "", 0, sc(16), sc(cy + 248), sc(300), sc(26), IDC_MCP_STATUS));
-        basic.push(make_control(hwnd, "BUTTON", "インストール / 更新", 0, sc(332), sc(cy + 244), sc(168), sc(30), IDC_MCP_INSTALL));
-        basic.push(make_control(hwnd, "STATIC", "ブリッジを起動し直します", 0, sc(16), sc(cy + 286), sc(300), sc(26), 0));
-        basic.push(make_control(hwnd, "BUTTON", "MCP を再起動", 0, sc(332), sc(cy + 282), sc(168), sc(30), IDC_MCP_RESTART));
-        let chk_mcp_autostart = make_control(hwnd, "BUTTON", "TC の起動時に MCP を起動する", BS_AUTOCHECKBOX, sc(16), sc(cy + 318), sc(460), sc(24), IDC_MCP_AUTOSTART);
-        basic.push(chk_mcp_autostart);
         // --- パッドタブ ---
         let chk_kb_show = make_control(hwnd, "BUTTON", "仮想キーボード呼び出しパッドを表示する", BS_AUTOCHECKBOX, sc(16), sc(cy), sc(484), sc(24), IDC_KB_SHOW);
         pad.push(chk_kb_show);
@@ -2862,12 +2861,23 @@ fn open_settings(main: Hwnd) {
         let swatch = make_control(hwnd, "STATIC", "", 0, sc(134), sc(cy + 172), sc(36), sc(28), IDC_COLOR_SWATCH);
         pad.push(swatch);
         pad.push(make_control(hwnd, "BUTTON", "フォント", 0, sc(196), sc(cy + 172), sc(110), sc(28), IDC_FONT_BTN));
-        let chk_mcp_show = make_control(hwnd, "BUTTON", "MCP呼び出しパッドを表示する", BS_AUTOCHECKBOX, sc(16), sc(cy + 212), sc(484), sc(24), IDC_MCP_SHOW);
-        pad.push(chk_mcp_show);
-        pad.push(make_control(hwnd, "BUTTON", "表示位置を調整", 0, sc(36), sc(cy + 242), sc(180), sc(28), IDC_MOVE_MCP));
+        // --- MCPタブ ---
+        // 連携 (旧・基本タブの「MCP 連携」欄) とパッドの MCP ボタン
+        // (旧・パッドタブの MCP グループ) をこのタブに集約する
+        mcp.push(make_control(hwnd, "STATIC", "MCP 連携", 0, sc(16), sc(cy), sc(460), sc(18), 0));
+        mcp.push(make_control(hwnd, "STATIC", "", 0, sc(16), sc(cy + 26), sc(300), sc(26), IDC_MCP_STATUS));
+        mcp.push(make_control(hwnd, "BUTTON", "インストール / 更新", 0, sc(332), sc(cy + 22), sc(168), sc(30), IDC_MCP_INSTALL));
+        mcp.push(make_control(hwnd, "STATIC", "ブリッジを起動し直します", 0, sc(16), sc(cy + 64), sc(300), sc(26), 0));
+        mcp.push(make_control(hwnd, "BUTTON", "MCP を再起動", 0, sc(332), sc(cy + 60), sc(168), sc(30), IDC_MCP_RESTART));
+        let chk_mcp_autostart = make_control(hwnd, "BUTTON", "TC の起動時に MCP を起動する", BS_AUTOCHECKBOX, sc(16), sc(cy + 100), sc(460), sc(24), IDC_MCP_AUTOSTART);
+        mcp.push(chk_mcp_autostart);
+        mcp.push(make_control(hwnd, "STATIC", "MCP ボタン", 0, sc(16), sc(cy + 140), sc(460), sc(18), 0));
+        let chk_mcp_show = make_control(hwnd, "BUTTON", "MCP呼び出しパッドを表示する", BS_AUTOCHECKBOX, sc(16), sc(cy + 166), sc(484), sc(24), IDC_MCP_SHOW);
+        mcp.push(chk_mcp_show);
+        mcp.push(make_control(hwnd, "BUTTON", "表示位置を調整", 0, sc(36), sc(cy + 196), sc(180), sc(28), IDC_MOVE_MCP));
         // --- タブ外 (下部固定) ---
-        let btn_save = make_control(hwnd, "BUTTON", "保存", 0, sc(332), sc(404), sc(80), sc(32), IDC_SAVE);
-        let btn_close = make_control(hwnd, "BUTTON", "閉じる", 0, sc(420), sc(404), sc(80), sc(32), IDC_CLOSE_BTN);
+        let btn_save = make_control(hwnd, "BUTTON", "保存", 0, sc(332), sc(296), sc(80), sc(32), IDC_SAVE);
+        let btn_close = make_control(hwnd, "BUTTON", "閉じる", 0, sc(420), sc(296), sc(80), sc(32), IDC_CLOSE_BTN);
         let st = state();
         set_check(chk_shortcut, shortcut_path().exists());
         set_check(chk_autostart, st.autostart != Autostart::Off);
@@ -2890,6 +2900,7 @@ fn open_settings(main: Hwnd) {
             tab,
             basic,
             pad,
+            mcp,
             btn_save,
             btn_close,
             dark: dark0,
