@@ -2465,6 +2465,105 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w: usize, l: isize) -> 
     }
 }
 
+// ---------- 設定ウィンドウ用の追加 FFI (タブ / テーマ / DWM) ----------
+const WM_ERASEBKGND: u32 = 0x0014;
+const WM_SETTINGCHANGE: u32 = 0x001A;
+const WM_NOTIFY: u32 = 0x004E;
+const WM_CTLCOLOREDIT: u32 = 0x0133;
+const WM_CTLCOLORBTN: u32 = 0x0135;
+const TCM_INSERTITEMW: u32 = 0x133E;
+const TCM_GETCURSEL: u32 = 0x130B;
+const TCIF_TEXT: u32 = 0x0001;
+const TCN_SELCHANGE: i32 = -551;
+const ICC_TAB_CLASSES: u32 = 0x0000_0008;
+const SPI_GETWORKAREA: u32 = 0x0030;
+const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+const COLOR_WINDOW: i32 = 5;
+const COLOR_WINDOWTEXT: i32 = 8;
+const KEY_READ: u32 = 0x0002_0019;
+
+#[repr(C)]
+struct TcItemW {
+    mask: u32,
+    state: u32,
+    state_mask: u32,
+    text: *mut u16,
+    cch_text_max: i32,
+    image: i32,
+    lparam: isize,
+}
+
+#[repr(C)]
+struct NmHdr {
+    hwnd_from: Hwnd,
+    id_from: usize,
+    code: u32,
+}
+
+#[repr(C)]
+struct InitCommonControlsExArg {
+    size: u32,
+    icc: u32,
+}
+
+#[link(name = "comctl32")]
+extern "system" {
+    fn InitCommonControlsEx(arg: *const InitCommonControlsExArg) -> i32;
+}
+
+#[link(name = "uxtheme")]
+extern "system" {
+    fn SetWindowTheme(hwnd: Hwnd, sub_app: *const u16, sub_id: *const u16) -> i32;
+}
+
+#[link(name = "dwmapi")]
+extern "system" {
+    fn DwmSetWindowAttribute(hwnd: Hwnd, attr: u32, value: *const c_void, size: u32) -> i32;
+}
+
+#[link(name = "advapi32")]
+extern "system" {
+    fn RegQueryValueExW(key: isize, name: *const u16, res: *mut u32, typ: *mut u32, data: *mut u8, len: *mut u32) -> i32;
+}
+
+/// Windows のアプリテーマがダークかどうか
+/// (HKCU\...\Themes\Personalize の AppsUseLightTheme、0 = ダーク)。
+/// 読めなければライト扱い
+fn system_dark_mode() -> bool {
+    unsafe {
+        let mut key: isize = 0;
+        let sub = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+        if RegOpenKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0, KEY_READ, &mut key) != 0 {
+            return false;
+        }
+        let name = wide("AppsUseLightTheme");
+        let mut typ: u32 = 0;
+        let mut data: u32 = 1;
+        let mut len: u32 = 4;
+        let rc = RegQueryValueExW(key, name.as_ptr(), std::ptr::null_mut(), &mut typ, &mut data as *mut u32 as *mut u8, &mut len);
+        RegCloseKey(key);
+        rc == 0 && data == 0
+    }
+}
+
+/// テーマ色 (COLORREF)。背景はラベル・窓地・入力欄で共用する単一色にし、
+/// コントロール種別ごとの色帯が出ないようにするのが要
+fn theme_colors(dark: bool) -> (u32, u32) {
+    if dark {
+        (0x0020_2020, 0x00FF_FFFF) // 背景 #202020 / 文字 白
+    } else {
+        unsafe { (GetSysColor(COLOR_WINDOW), GetSysColor(COLOR_WINDOWTEXT)) }
+    }
+}
+
+/// タイトルバーを OS テーマに合わせる (古い Windows では失敗するが無視)
+fn set_dark_titlebar(hwnd: Hwnd, dark: bool) {
+    let v: i32 = if dark { 1 } else { 0 };
+    unsafe {
+        DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &v as *const i32 as *const c_void, 4);
+    }
+}
+
 // ---------- 設定ウィンドウ ----------
 // 起動まわりの設定だけを扱う小さなウィンドウ (通常のコントロールで作る。
 // パッドは止めない: パッド経由のクリックでそのまま操作できる)
@@ -2484,6 +2583,7 @@ const IDC_MCP_INSTALL: usize = 2020;
 const IDC_MCP_STATUS: usize = 2021;
 const IDC_MOVE_MCP: usize = 2022;
 const IDC_MCP_SHOW: usize = 2023;
+const IDC_SETTINGS_TAB: usize = 2030;
 const IDC_KB_SHOW: usize = 2013;
 const IDC_HINT_SHOW: usize = 2014;
 const IDC_HINT_TEXT: usize = 2015;
@@ -2503,6 +2603,15 @@ const BS_AUTORADIOBUTTON: u32 = 0x0000_0009;
 static mut SETTINGS_HWND: Hwnd = 0;
 
 struct SettingsUi {
+    tab: Hwnd,
+    basic: Vec<Hwnd>,
+    pad: Vec<Hwnd>,
+    btn_save: Hwnd,
+    btn_close: Hwnd,
+    dark: bool,
+    bg_color: u32,
+    text_color: u32,
+    bg_brush: isize,
     chk_shortcut: Hwnd,
     chk_kb_show: Hwnd,
     chk_hint_show: Hwnd,
@@ -2562,6 +2671,52 @@ fn get_check(hwnd: Hwnd) -> bool {
     unsafe { SendMessageW(hwnd, BM_GETCHECK, 0, 0) == 1 }
 }
 
+/// 設定ウィンドウ全体へ現在のテーマを適用する (生成直後と OS の
+/// テーマ変更時)。背景ブラシ・タイトルバー・各コントロールのテーマを
+/// まとめて差し替える
+fn settings_apply_theme(hwnd: Hwnd) {
+    unsafe {
+        let dark = system_dark_mode();
+        let (bg, text) = theme_colors(dark);
+        set_dark_titlebar(hwnd, dark);
+        if let Some(ui) = SETTINGS_UI.as_mut() {
+            ui.dark = dark;
+            ui.bg_color = bg;
+            ui.text_color = text;
+            let new_brush = CreateSolidBrush(bg);
+            if ui.bg_brush != 0 {
+                DeleteObject(ui.bg_brush);
+            }
+            ui.bg_brush = new_brush;
+            let theme_name = if dark { wide("DarkMode_Explorer") } else { wide("") };
+            let mut all: Vec<Hwnd> = Vec::new();
+            all.push(ui.tab);
+            all.extend_from_slice(&ui.basic);
+            all.extend_from_slice(&ui.pad);
+            all.push(ui.btn_save);
+            all.push(ui.btn_close);
+            for h in all {
+                SetWindowTheme(h, theme_name.as_ptr(), std::ptr::null());
+                InvalidateRect(h, std::ptr::null(), 1);
+            }
+        }
+        InvalidateRect(hwnd, std::ptr::null(), 1);
+    }
+}
+
+/// タブの出し分け (idx: 0 = 基本, 1 = パッド)。隠れた側のコントロールも
+/// 値は保持されるので、保存は従来どおり全項目を読む
+fn settings_show_tab(idx: usize) {
+    if let Some(ui) = unsafe { SETTINGS_UI.as_ref() } {
+        for &h in &ui.basic {
+            unsafe { ShowWindow(h, if idx == 0 { SW_SHOW } else { SW_HIDE }) };
+        }
+        for &h in &ui.pad {
+            unsafe { ShowWindow(h, if idx == 1 { SW_SHOW } else { SW_HIDE }) };
+        }
+    }
+}
+
 fn open_settings(main: Hwnd) {
     use touch_cursor::logic::Autostart;
     unsafe {
@@ -2584,20 +2739,36 @@ fn open_settings(main: Hwnd) {
             lpsz_class_name: class_name.as_ptr(),
         };
         RegisterClassW(&wc);
-        let (sw, sh) = (GetSystemMetrics(0), GetSystemMetrics(1));
         // 高 DPI では物理ピクセル固定だと小さくて切れるので、DPI 倍率で
         // 窓・部品・フォントを丸ごと拡大する
         let dpi_scale = GetDpiForSystem() as f32 / 96.0;
         let sc = |v: i32| (v as f32 * dpi_scale).round() as i32;
-        let (w, h) = (sc(520), sc(630));
+        let (w, h) = (sc(520), sc(412));
+        // ワークエリアの中央に出し、端を超える場合は内側へ寄せる
+        let mut wa = Rect::default();
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut wa as *mut Rect as *mut c_void, 0);
+        let mut x = wa.left + (wa.right - wa.left - w) / 2;
+        let mut y = wa.top + (wa.bottom - wa.top - h) / 2;
+        if x + w > wa.right {
+            x = wa.right - w;
+        }
+        if x < wa.left {
+            x = wa.left;
+        }
+        if y + h > wa.bottom {
+            y = wa.bottom - h;
+        }
+        if y < wa.top {
+            y = wa.top;
+        }
         let title = wide("TouchCursor 設定");
         let hwnd = CreateWindowExW(
             0,
             class_name.as_ptr(),
             title.as_ptr(),
             WS_CAPTION | WS_SYSMENU,
-            (sw - w) / 2,
-            (sh - h) / 2,
+            x,
+            y,
             w,
             h,
             0,
@@ -2611,29 +2782,55 @@ fn open_settings(main: Hwnd) {
         SETTINGS_HWND = hwnd;
         SETTINGS_MAIN = main;
         UI_FONT = CreateFontW(-sc(12), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 0, 0, wide("Yu Gothic UI").as_ptr());
-        let chk_shortcut = make_control(hwnd, "BUTTON", "デスクトップにショートカットを作成する", BS_AUTOCHECKBOX, sc(16), sc(14), sc(460), sc(24), IDC_SHORTCUT_CHK);
-        let chk_autostart = make_control(hwnd, "BUTTON", "Windows の起動時に自動で立ち上げる", BS_AUTOCHECKBOX, sc(16), sc(46), sc(460), sc(24), IDC_AUTOSTART);
-        let radio_user = make_control(hwnd, "BUTTON", "ユーザー権限で起動する", BS_AUTORADIOBUTTON | WS_GROUP, sc(36), sc(76), sc(440), sc(24), IDC_SCOPE_USER);
-        let radio_admin = make_control(hwnd, "BUTTON", "管理者権限で起動する", BS_AUTORADIOBUTTON, sc(36), sc(104), sc(440), sc(24), IDC_SCOPE_ADMIN);
-        make_control(hwnd, "STATIC", "管理者権限はタスクスケジューラへの登録です（登録・解除のときに UAC が出ます）", 0, sc(36), sc(132), sc(460), sc(18), 0);
-        let chk_startpad = make_control(hwnd, "BUTTON", "アプリ起動時にパッドを有効にする", BS_AUTOCHECKBOX, sc(16), sc(162), sc(460), sc(24), IDC_STARTPAD);
-        make_control(hwnd, "BUTTON", "Windows のタスクバー設定を開く", 0, sc(16), sc(192), sc(300), sc(30), IDC_TASKBAR_SETTINGS);
-        make_control(hwnd, "STATIC", "パッドの設定", 0, sc(16), sc(236), sc(460), sc(18), 0);
-        let chk_kb_show = make_control(hwnd, "BUTTON", "仮想キーボード呼び出しパッドを表示する", BS_AUTOCHECKBOX, sc(16), sc(258), sc(484), sc(24), IDC_KB_SHOW);
-        make_control(hwnd, "BUTTON", "表示位置を調整", 0, sc(36), sc(286), sc(180), sc(28), IDC_MOVE_KB);
-        let chk_hint_show = make_control(hwnd, "BUTTON", "有効時にヘルプを表示する", BS_AUTOCHECKBOX, sc(16), sc(326), sc(484), sc(24), IDC_HINT_SHOW);
-        make_control(hwnd, "BUTTON", "表示位置を調整", 0, sc(36), sc(354), sc(180), sc(28), IDC_MOVE_HINT);
-        make_control(hwnd, "STATIC", "文言", 0, sc(16), sc(394), sc(44), sc(22), 0);
-        let edit_text = make_control(hwnd, "EDIT", "", 0x0080_0000 | 0x0000_0080, sc(64), sc(390), sc(436), sc(26), IDC_HINT_TEXT);
-        make_control(hwnd, "BUTTON", "文字の色", 0, sc(16), sc(424), sc(110), sc(28), IDC_COLOR_BTN);
-        let swatch = make_control(hwnd, "STATIC", "", 0, sc(134), sc(424), sc(36), sc(28), IDC_COLOR_SWATCH);
-        make_control(hwnd, "BUTTON", "フォント", 0, sc(196), sc(424), sc(110), sc(28), IDC_FONT_BTN);
-        let chk_mcp_show = make_control(hwnd, "BUTTON", "MCP呼び出しパッドを表示する", BS_AUTOCHECKBOX, sc(16), sc(462), sc(484), sc(24), IDC_MCP_SHOW);
-        make_control(hwnd, "BUTTON", "表示位置を調整", 0, sc(36), sc(490), sc(180), sc(28), IDC_MOVE_MCP);
-        make_control(hwnd, "STATIC", "", 0, sc(16), sc(528), sc(300), sc(26), IDC_MCP_STATUS);
-        make_control(hwnd, "BUTTON", "インストール / 更新", 0, sc(332), sc(524), sc(168), sc(30), IDC_MCP_INSTALL);
-        make_control(hwnd, "BUTTON", "保存", 0, sc(332), sc(566), sc(80), sc(32), IDC_SAVE);
-        make_control(hwnd, "BUTTON", "閉じる", 0, sc(420), sc(566), sc(80), sc(32), IDC_CLOSE_BTN);
+        // タブはツマミの帯だけを本物のタブコントロールにし、中身は窓の
+        // 地の上に直接置く (タブのページ色とラベル色がずれて帯になるのを
+        // 避け、背景を窓の単一色で統一するため)
+        InitCommonControlsEx(&InitCommonControlsExArg { size: std::mem::size_of::<InitCommonControlsExArg>() as u32, icc: ICC_TAB_CLASSES });
+        let tab = make_control(hwnd, "SysTabControl32", "", 0, sc(8), sc(8), sc(488), sc(34), IDC_SETTINGS_TAB);
+        for (i, label) in ["基本", "パッド"].iter().enumerate() {
+            let text = wide(label);
+            let item = TcItemW { mask: TCIF_TEXT, state: 0, state_mask: 0, text: text.as_ptr() as *mut u16, cch_text_max: 0, image: -1, lparam: 0 };
+            SendMessageW(tab, TCM_INSERTITEMW, i, &item as *const TcItemW as isize);
+        }
+        let cy = 48; // タブの帯の下が中身の原点
+        let mut basic: Vec<Hwnd> = Vec::new();
+        let mut pad: Vec<Hwnd> = Vec::new();
+        // --- 基本タブ ---
+        let chk_shortcut = make_control(hwnd, "BUTTON", "デスクトップにショートカットを作成する", BS_AUTOCHECKBOX, sc(16), sc(cy), sc(460), sc(24), IDC_SHORTCUT_CHK);
+        basic.push(chk_shortcut);
+        let chk_autostart = make_control(hwnd, "BUTTON", "Windows の起動時に自動で立ち上げる", BS_AUTOCHECKBOX, sc(16), sc(cy + 32), sc(460), sc(24), IDC_AUTOSTART);
+        basic.push(chk_autostart);
+        let radio_user = make_control(hwnd, "BUTTON", "ユーザー権限で起動する", BS_AUTORADIOBUTTON | WS_GROUP, sc(36), sc(cy + 62), sc(440), sc(24), IDC_SCOPE_USER);
+        basic.push(radio_user);
+        let radio_admin = make_control(hwnd, "BUTTON", "管理者権限で起動する", BS_AUTORADIOBUTTON, sc(36), sc(cy + 90), sc(440), sc(24), IDC_SCOPE_ADMIN);
+        basic.push(radio_admin);
+        basic.push(make_control(hwnd, "STATIC", "管理者権限はタスクスケジューラへの登録です（登録・解除のときに UAC が出ます）", 0, sc(36), sc(cy + 118), sc(460), sc(18), 0));
+        let chk_startpad = make_control(hwnd, "BUTTON", "アプリ起動時にパッドを有効にする", BS_AUTOCHECKBOX, sc(16), sc(cy + 148), sc(460), sc(24), IDC_STARTPAD);
+        basic.push(chk_startpad);
+        basic.push(make_control(hwnd, "BUTTON", "Windows のタスクバー設定を開く", 0, sc(16), sc(cy + 178), sc(300), sc(30), IDC_TASKBAR_SETTINGS));
+        basic.push(make_control(hwnd, "STATIC", "MCP 連携", 0, sc(16), sc(cy + 222), sc(460), sc(18), 0));
+        basic.push(make_control(hwnd, "STATIC", "", 0, sc(16), sc(cy + 248), sc(300), sc(26), IDC_MCP_STATUS));
+        basic.push(make_control(hwnd, "BUTTON", "インストール / 更新", 0, sc(332), sc(cy + 244), sc(168), sc(30), IDC_MCP_INSTALL));
+        // --- パッドタブ ---
+        let chk_kb_show = make_control(hwnd, "BUTTON", "仮想キーボード呼び出しパッドを表示する", BS_AUTOCHECKBOX, sc(16), sc(cy), sc(484), sc(24), IDC_KB_SHOW);
+        pad.push(chk_kb_show);
+        pad.push(make_control(hwnd, "BUTTON", "表示位置を調整", 0, sc(36), sc(cy + 30), sc(180), sc(28), IDC_MOVE_KB));
+        let chk_hint_show = make_control(hwnd, "BUTTON", "有効時にヘルプを表示する", BS_AUTOCHECKBOX, sc(16), sc(cy + 70), sc(484), sc(24), IDC_HINT_SHOW);
+        pad.push(chk_hint_show);
+        pad.push(make_control(hwnd, "BUTTON", "表示位置を調整", 0, sc(36), sc(cy + 100), sc(180), sc(28), IDC_MOVE_HINT));
+        pad.push(make_control(hwnd, "STATIC", "文言", 0, sc(16), sc(cy + 142), sc(44), sc(22), 0));
+        let edit_text = make_control(hwnd, "EDIT", "", 0x0080_0000 | 0x0000_0080, sc(64), sc(cy + 138), sc(436), sc(26), IDC_HINT_TEXT);
+        pad.push(edit_text);
+        pad.push(make_control(hwnd, "BUTTON", "文字の色", 0, sc(16), sc(cy + 172), sc(110), sc(28), IDC_COLOR_BTN));
+        let swatch = make_control(hwnd, "STATIC", "", 0, sc(134), sc(cy + 172), sc(36), sc(28), IDC_COLOR_SWATCH);
+        pad.push(swatch);
+        pad.push(make_control(hwnd, "BUTTON", "フォント", 0, sc(196), sc(cy + 172), sc(110), sc(28), IDC_FONT_BTN));
+        let chk_mcp_show = make_control(hwnd, "BUTTON", "MCP呼び出しパッドを表示する", BS_AUTOCHECKBOX, sc(16), sc(cy + 212), sc(484), sc(24), IDC_MCP_SHOW);
+        pad.push(chk_mcp_show);
+        pad.push(make_control(hwnd, "BUTTON", "表示位置を調整", 0, sc(36), sc(cy + 242), sc(180), sc(28), IDC_MOVE_MCP));
+        // --- タブ外 (下部固定) ---
+        let btn_save = make_control(hwnd, "BUTTON", "保存", 0, sc(332), sc(336), sc(80), sc(32), IDC_SAVE);
+        let btn_close = make_control(hwnd, "BUTTON", "閉じる", 0, sc(420), sc(336), sc(80), sc(32), IDC_CLOSE_BTN);
         let st = state();
         set_check(chk_shortcut, shortcut_path().exists());
         set_check(chk_autostart, st.autostart != Autostart::Off);
@@ -2649,7 +2846,18 @@ fn open_settings(main: Hwnd) {
         SetWindowTextW(edit_text, wide(&st.hint_text).as_ptr());
         refresh_mcp_status(hwnd);
         let color_brush = CreateSolidBrush(swap_rb(st.hint_color));
+        let dark0 = system_dark_mode();
+        let (bg0, text0) = theme_colors(dark0);
         SETTINGS_UI = Some(SettingsUi {
+            tab,
+            basic,
+            pad,
+            btn_save,
+            btn_close,
+            dark: dark0,
+            bg_color: bg0,
+            text_color: text0,
+            bg_brush: CreateSolidBrush(bg0),
             chk_shortcut,
             chk_kb_show,
             chk_hint_show,
@@ -2668,6 +2876,8 @@ fn open_settings(main: Hwnd) {
             chk_startpad,
             font: UI_FONT,
         });
+        settings_apply_theme(hwnd);
+        settings_show_tab(0);
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
     }
@@ -2742,11 +2952,61 @@ fn settings_save(hwnd: Hwnd) {
 
 unsafe extern "system" fn settings_wndproc(hwnd: Hwnd, msg: u32, w: usize, l: isize) -> Lresult {
     match msg {
-        WM_CTLCOLORSTATIC => {
+        WM_ERASEBKGND => {
+            // 窓の地はテーマ背景の単一色で塗る (クラスブラシは持たない作り)
             if let Some(ui) = unsafe { SETTINGS_UI.as_ref() } {
-                if l == ui.swatch {
+                let mut rc = Rect::default();
+                unsafe {
+                    GetClientRect(hwnd, &mut rc);
+                    FillRect(w as isize, &rc, ui.bg_brush);
+                }
+                return 1;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, w, l) }
+        }
+        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN | WM_CTLCOLOREDIT => {
+            if let Some(ui) = unsafe { SETTINGS_UI.as_ref() } {
+                if msg == WM_CTLCOLORSTATIC && l == ui.swatch {
                     unsafe { SetBkColor(w as isize, swap_rb(ui.color_rgb)) };
                     return ui.color_brush as Lresult;
+                }
+                // ラベル類の背景はすべて窓の地と同じ色・ブラシで答え、
+                // コントロール種別ごとの色帯が出ないようにする
+                unsafe {
+                    SetTextColor(w as isize, ui.text_color);
+                    SetBkColor(w as isize, ui.bg_color);
+                }
+                return ui.bg_brush as Lresult;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, w, l) }
+        }
+        WM_NOTIFY => {
+            if l != 0 {
+                let hdr = unsafe { &*(l as *const NmHdr) };
+                if let Some(ui) = unsafe { SETTINGS_UI.as_ref() } {
+                    if hdr.hwnd_from == ui.tab && hdr.code as i32 == TCN_SELCHANGE {
+                        let sel = unsafe { SendMessageW(ui.tab, TCM_GETCURSEL, 0, 0) };
+                        settings_show_tab(sel as usize);
+                        return 0;
+                    }
+                }
+            }
+            unsafe { DefWindowProcW(hwnd, msg, w, l) }
+        }
+        WM_SETTINGCHANGE => {
+            // OS のテーマ変更に再起動なしで追随する
+            if l != 0 {
+                let mut s = Vec::new();
+                let mut p = l as *const u16;
+                unsafe {
+                    while *p != 0 && s.len() < 64 {
+                        s.push(*p);
+                        p = p.add(1);
+                    }
+                }
+                if String::from_utf16_lossy(&s) == "ImmersiveColorSet" {
+                    settings_apply_theme(hwnd);
+                    return 0;
                 }
             }
             unsafe { DefWindowProcW(hwnd, msg, w, l) }
@@ -2890,6 +3150,9 @@ unsafe extern "system" fn settings_wndproc(hwnd: Hwnd, msg: u32, w: usize, l: is
                     }
                     if ui.color_brush != 0 {
                         DeleteObject(ui.color_brush);
+                    }
+                    if ui.bg_brush != 0 {
+                        DeleteObject(ui.bg_brush);
                     }
                 }
                 UI_FONT = 0;
