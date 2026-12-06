@@ -1,13 +1,19 @@
 //! アップデート確認 (main.rs から機械的に分割。振る舞い変更なし)
 
 use std::os::windows::process::CommandExt;
-
-use crate::ffi::*;
-use crate::state::*;
-use crate::install::*;
-use crate::tray::*;
-use crate::ui::*;
-
+use crate::ffi::{
+    CREATE_NO_WINDOW,
+    CloseHandle,
+    DestroyWindow,
+    Hwnd,
+    IDOK,
+    MB_OK,
+    MB_OKCANCEL,
+};
+use crate::state::{state};
+use crate::install::{MUTEX_HANDLE};
+use crate::tray::{refresh_tray_icon, tray_modify_icon};
+use crate::ui::{msgbox};
 // ---------- アップデート確認 (手動) ----------
 
 pub(crate) fn parse_version(s: &str) -> (u32, u32, u32) {

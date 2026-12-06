@@ -1,23 +1,91 @@
 //! パッドと入力処理 (main.rs から機械的に分割。振る舞い変更なし)
 
 use std::ffi::c_void;
-
-use crate::ffi::*;
-use crate::state::*;
-use crate::tray::*;
-use crate::mcp::*;
-use crate::ui::*;
-use crate::settings_ui::*;
-
-pub(crate) const WHEEL_STEP_PX: f32 = 28.0;
-pub(crate) const SMOKE_ALPHA: u32 = 18; // 背景のα (ピクセル単位αでほぼ透明に)
+use crate::ffi::{
+    AC_SRC_ALPHA,
+    AC_SRC_OVER,
+    BitmapInfo,
+    BitmapInfoHeader,
+    BlendFunction,
+    CoCreateInstance,
+    CoInitializeEx,
+    CoUninitialize,
+    CombineRgn,
+    CreateCompatibleDC,
+    CreateDIBSection,
+    CreateFontW,
+    CreateRectRgn,
+    CreateSolidBrush,
+    DT_CENTER,
+    DT_SINGLELINE,
+    DT_VCENTER,
+    DeleteDC,
+    DeleteObject,
+    DrawTextW,
+    FillRect,
+    FrameRect,
+    GetCursorPos,
+    GetDesktopWindow,
+    GetDpiForSystem,
+    GetPointerInfo,
+    GetSystemMetrics,
+    GetTextExtentPoint32W,
+    GetTickCount64,
+    Guid,
+    HWND_TOPMOST,
+    Hwnd,
+    INPUT_MOUSE,
+    Input,
+    KillTimer,
+    MOUSEEVENTF_ABSOLUTE,
+    MOUSEEVENTF_LEFTDOWN,
+    MOUSEEVENTF_LEFTUP,
+    MOUSEEVENTF_MOVE,
+    MOUSEEVENTF_RIGHTDOWN,
+    MOUSEEVENTF_RIGHTUP,
+    MOUSEEVENTF_WHEEL,
+    MouseInput,
+    PT_TOUCH,
+    Point,
+    PointerInfo,
+    RGN_DIFF,
+    Rect,
+    SWP_NOACTIVATE,
+    SW_HIDE,
+    SW_SHOWNOACTIVATE,
+    SelectObject,
+    SendInput,
+    SetBkMode,
+    SetTextColor,
+    SetTimer,
+    SetWindowPos,
+    SetWindowRgn,
+    ShowWindow,
+    Sleep,
+    SystemParametersInfoW,
+    TRANSPARENT_BK,
+    TextSize,
+    ULW_ALPHA,
+    UpdateLayeredWindow,
+    WHEEL_DELTA,
+    WM_POINTERDOWN,
+    WM_POINTERUP,
+    WM_POINTERUPDATE,
+};
+use crate::state::{Contact, Mode, State, save_settings, state};
+use crate::tray::{refresh_tray_icon};
+use crate::mcp::{launch_mcp, mcp_rect};
+use crate::ui::{wide};
+use crate::settings_ui::{SETTINGS_MAIN, open_settings};
+const WHEEL_STEP_PX: f32 = 28.0;
+const SMOKE_ALPHA: u32 = 18; // 背景のα (ピクセル単位αでほぼ透明に)
 pub(crate) const BTN_SIZE: i32 = 64;
 
 /// カーソル周りに小さな穴を常時開ける。下のアプリへマウス移動
 /// (ホバー) とクリックを通すため。数pxの移動では張り替えない。
 /// State は引数で受け取る (呼び出し側が借用を持ったまま state() を
 /// 取り直す形にしないため)
-pub(crate) fn apply_hole(st: &mut State, hwnd: Hwnd, force: bool) {
+fn apply_hole(st: &mut State, hwnd: Hwnd, force: bool) {
     let (cx, cy) = (st.cursor_x.round() as i32, st.cursor_y.round() as i32);
     if !force && (cx - st.hole_cx).abs() < 3 && (cy - st.hole_cy).abs() < 3 {
         return;
@@ -75,7 +143,7 @@ pub(crate) fn work_area() -> Rect {
 }
 
 /// 画面全体の矩形
-pub(crate) fn screen_rect() -> Rect {
+fn screen_rect() -> Rect {
     Rect {
         left: 0,
         top: 0,
@@ -89,7 +157,7 @@ pub(crate) fn swap_rb(c: u32) -> u32 {
     ((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF)
 }
 
-pub(crate) fn btn_rect() -> Rect {
+fn btn_rect() -> Rect {
     // 位置は作業領域に対する比率で持ち、画面内に収まるよう丸める
     let st = state();
     let wa = work_area();
@@ -109,13 +177,13 @@ pub(crate) fn btn_rect() -> Rect {
 }
 
 /// ヘルプのフォントの高さ (pt から DPI 連動で px 化)
-pub(crate) fn hint_font_height() -> i32 {
+fn hint_font_height() -> i32 {
     let dpi = unsafe { GetDpiForSystem() } as i32;
     ((state().hint_font_pt as i32 * dpi + 36) / 72).max(10)
 }
 
 /// ヘルプ用フォントを作る (高さ px と太さを指定)
-pub(crate) fn make_hint_font(height_px: i32, weight: i32) -> isize {
+fn make_hint_font(height_px: i32, weight: i32) -> isize {
     let st = state();
     unsafe {
         CreateFontW(
@@ -127,7 +195,7 @@ pub(crate) fn make_hint_font(height_px: i32, weight: i32) -> isize {
     }
 }
 
-pub(crate) fn measure_hint_text(text: &str, fh: i32, weight: i32) -> i32 {
+fn measure_hint_text(text: &str, fh: i32, weight: i32) -> i32 {
     unsafe {
         let dc = CreateCompatibleDC(0);
         let font = make_hint_font(fh, weight);
@@ -143,7 +211,7 @@ pub(crate) fn measure_hint_text(text: &str, fh: i32, weight: i32) -> i32 {
 }
 
 /// 説明文の表示枠 (画面全体に対する比率で配置。fx が負なら中央)
-pub(crate) fn hint_box() -> Rect {
+fn hint_box() -> Rect {
     let st = state();
     let wa = screen_rect();
     let fh = hint_font_height();
@@ -168,7 +236,7 @@ pub(crate) fn hint_box() -> Rect {
 }
 
 // ---------- マウス注入 ----------
-pub(crate) fn send_mouse(dx: i32, dy: i32, data: i32, flags: u32) {
+fn send_mouse(dx: i32, dy: i32, data: i32, flags: u32) {
     let input = Input {
         type_: INPUT_MOUSE,
         _align: 0,
@@ -188,7 +256,7 @@ pub(crate) fn send_mouse(dx: i32, dy: i32, data: i32, flags: u32) {
 
 /// 左ボタンの押下/解放だけを送る (D&D 用)。
 /// 配送はカーソル周りの常駐の穴 (apply_hole) 経由。
-pub(crate) fn mouse_left(st: &mut State, hwnd: Hwnd, down: bool) {
+fn mouse_left(st: &mut State, hwnd: Hwnd, down: bool) {
     apply_hole(st, hwnd, true);
     send_mouse(0, 0, 0, if down { MOUSEEVENTF_LEFTDOWN } else { MOUSEEVENTF_LEFTUP });
     unsafe { Sleep(10) };
@@ -197,7 +265,7 @@ pub(crate) fn mouse_left(st: &mut State, hwnd: Hwnd, down: bool) {
 
 /// クリックはカーソル周りの常駐の穴を通して下のアプリへ届ける。
 /// オーバーレイ自体は表示したままなのでチラつかない。
-pub(crate) fn click(st: &mut State, hwnd: Hwnd, right: bool) {
+fn click(st: &mut State, hwnd: Hwnd, right: bool) {
     let (down, up) = if right {
         (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP)
     } else {
@@ -209,13 +277,13 @@ pub(crate) fn click(st: &mut State, hwnd: Hwnd, right: bool) {
     send_mouse(0, 0, 0, up);
 }
 
-pub(crate) const CLSID_UIHOST_NO_LAUNCH: Guid = Guid {
+const CLSID_UIHOST_NO_LAUNCH: Guid = Guid {
     d1: 0x4CE576FA,
     d2: 0x83DC,
     d3: 0x4F88,
     d4: [0x95, 0x1C, 0x9D, 0x07, 0x82, 0xB4, 0xE3, 0x76],
 };
-pub(crate) const IID_ITIP_INVOCATION: Guid = Guid {
+const IID_ITIP_INVOCATION: Guid = Guid {
     d1: 0x37C994E7,
     d2: 0x432B,
     d3: 0x4834,
@@ -225,7 +293,7 @@ pub(crate) const IID_ITIP_INVOCATION: Guid = Guid {
 /// 仮想キーボードを開く。TabTip.exe を起動するだけでは Windows 11 で
 /// 表示されないことがあるため、ITipInvocation::Toggle で表示させる。
 /// COM は TabTip プロセスが居ないと「クラス未登録」になるので先に起動する。
-pub(crate) fn toggle_touch_keyboard() {
+fn toggle_touch_keyboard() {
     let _ = std::process::Command::new(
         "C:\\Program Files\\Common Files\\microsoft shared\\ink\\TabTip.exe",
     )
@@ -328,7 +396,7 @@ pub(crate) fn on_pointer(hwnd: Hwnd, msg: u32, w: usize) {
 /// 移動モード中のポインタ処理: パッド全体が操作面で、対象の要素が
 /// カーソルと同じ相対移動 (指の移動量 x 倍率) で動く。タップで決定して
 /// 設定画面へ戻る
-pub(crate) fn move_pointer(hwnd: Hwnd, msg: u32, x: f32, y: f32, now: u64) {
+fn move_pointer(hwnd: Hwnd, msg: u32, x: f32, y: f32, now: u64) {
     let st = state();
     match msg {
         WM_POINTERDOWN => {
@@ -392,7 +460,7 @@ pub(crate) fn move_pointer(hwnd: Hwnd, msg: u32, x: f32, y: f32, now: u64) {
     }
 }
 
-pub(crate) fn contact_down(hwnd: Hwnd, id: u32, x: f32, y: f32, now: u64) {
+fn contact_down(hwnd: Hwnd, id: u32, x: f32, y: f32, now: u64) {
     if state().mode == Mode::Pad && state().mcp_show {
         // MCPボタン: ブリッジを起動する (範囲の選択はブリッジ側)
         let mr = mcp_rect();
@@ -452,7 +520,7 @@ pub(crate) fn contact_down(hwnd: Hwnd, id: u32, x: f32, y: f32, now: u64) {
     }
 }
 
-pub(crate) fn contact_move(hwnd: Hwnd, id: u32, x: f32, y: f32) {
+fn contact_move(hwnd: Hwnd, id: u32, x: f32, y: f32) {
     let st = state();
     let n = st.contacts.len();
     // 接触の更新はここで終え、get_mut の借用を手放してから先へ進む。
@@ -526,7 +594,7 @@ pub(crate) fn contact_move(hwnd: Hwnd, id: u32, x: f32, y: f32) {
 }
 
 /// 自前で管理している座標へ実カーソルを置き直す (絶対座標 SendInput)
-pub(crate) fn reassert_cursor() {
+fn reassert_cursor() {
     let st = state();
     let (sw, sh) = unsafe { (GetSystemMetrics(0), GetSystemMetrics(1)) };
     if sw <= 1 || sh <= 1 {
@@ -551,7 +619,7 @@ pub(crate) fn on_post_up_timer(hwnd: Hwnd) {
     }
 }
 
-pub(crate) fn contact_up(hwnd: Hwnd, id: u32, now: u64) {
+fn contact_up(hwnd: Hwnd, id: u32, now: u64) {
     let st = state();
     st.contacts.remove(&id);
     if !st.contacts.is_empty() || st.session_max_contacts == 0 {
@@ -600,12 +668,12 @@ pub(crate) fn contact_up(hwnd: Hwnd, id: u32, now: u64) {
 }
 
 // ---------- クリック仲裁 ----------
-pub(crate) fn clear_pending(st: &mut State, hwnd: Hwnd) {
+fn clear_pending(st: &mut State, hwnd: Hwnd) {
     st.pending_click = false;
     unsafe { KillTimer(hwnd, 2) };
 }
 
-pub(crate) fn flush_pending_click(st: &mut State, hwnd: Hwnd) {
+fn flush_pending_click(st: &mut State, hwnd: Hwnd) {
     if st.pending_click {
         clear_pending(st, hwnd);
         click(st, hwnd, false);

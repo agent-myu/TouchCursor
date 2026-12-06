@@ -1,10 +1,30 @@
 //! テーマと共通部品 (main.rs から機械的に分割。振る舞い変更なし)
 
 use std::ffi::c_void;
-
-use crate::ffi::*;
-use crate::install::*;
-
+use crate::ffi::{
+    BM_GETCHECK,
+    BM_SETCHECK,
+    COLOR_WINDOW,
+    COLOR_WINDOWTEXT,
+    CreateWindowExW,
+    DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DwmSetWindowAttribute,
+    GetModuleHandleW,
+    GetStockObject,
+    GetSysColor,
+    HKEY_CURRENT_USER,
+    Hwnd,
+    KEY_READ,
+    MB_ICONINFORMATION,
+    MessageBoxW,
+    RegCloseKey,
+    RegOpenKeyExW,
+    RegQueryValueExW,
+    SendMessageW,
+    WM_SETFONT,
+    WS_CHILD,
+    WS_VISIBLE,
+};
 pub(crate) fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }

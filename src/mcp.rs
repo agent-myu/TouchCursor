@@ -1,14 +1,25 @@
 //! TouchCursorMCP 連携 (main.rs から機械的に分割。振る舞い変更なし)
 
 use std::os::windows::process::CommandExt;
-
-use crate::ffi::*;
-use crate::state::*;
-use crate::pad::*;
-use crate::tray::*;
-use crate::updater::*;
-use crate::ui::*;
-
+use crate::ffi::{
+    CREATE_NO_WINDOW,
+    GetDlgItem,
+    Hwnd,
+    IDC_MCP_STATUS,
+    IDOK,
+    MB_OK,
+    MB_OKCANCEL,
+    MessageBoxW,
+    NIM_MODIFY,
+    Rect,
+    SetWindowTextW,
+    Shell_NotifyIconW,
+};
+use crate::state::{Mode, save_settings, settings_path, state};
+use crate::pad::{BTN_SIZE, kb_rect, set_mode, work_area};
+use crate::tray::{tray_data};
+use crate::updater::{curl_err, parse_version};
+use crate::ui::{msgbox, wide};
 /// MCP ボタン (キーボードボタンの左隣)。押すとブリッジを起動するだけ。
 /// 範囲の選択や窓の制御はブリッジ側の窓で行う (TC 側は最小限)
 pub(crate) fn mcp_rect() -> Rect {
@@ -86,7 +97,7 @@ pub(crate) fn enter_mcp(hwnd: Hwnd) {
 }
 
 /// MCP中 を終える (パッドを元に戻す)
-pub(crate) fn exit_mcp(hwnd: Hwnd) {
+fn exit_mcp(hwnd: Hwnd) {
     let st = state();
     if !st.mcp_active {
         return;

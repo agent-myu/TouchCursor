@@ -546,6 +546,10 @@ pub(crate) const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
 pub(crate) const COLOR_WINDOW: i32 = 5;
 pub(crate) const COLOR_WINDOWTEXT: i32 = 8;
 pub(crate) const KEY_READ: u32 = 0x0002_0019;
+pub(crate) const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as i32 as isize;
+pub(crate) const KEY_SET_VALUE: u32 = 0x0002;
+pub(crate) const REG_SZ: u32 = 1;
+pub(crate) const ERROR_ALREADY_EXISTS: u32 = 183;
 
 #[repr(C)]
 pub(crate) struct TcItemW {

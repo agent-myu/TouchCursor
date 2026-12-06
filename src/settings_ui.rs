@@ -1,22 +1,113 @@
 //! 設定ウィンドウ (main.rs から機械的に分割。振る舞い変更なし)
 
 use std::ffi::c_void;
-
-use crate::ffi::*;
-use crate::state::*;
-use crate::install::*;
-use crate::pad::*;
-use crate::mcp::*;
-use crate::updater::*;
-use crate::ui::*;
-
+use crate::ffi::{
+    BS_AUTOCHECKBOX,
+    BS_AUTORADIOBUTTON,
+    CUSTOM_COLORS,
+    ChooseColorW,
+    ChooseFontW,
+    CreateFontW,
+    CreateSolidBrush,
+    CreateWindowExW,
+    DefWindowProcW,
+    DeleteObject,
+    DestroyWindow,
+    EnableWindow,
+    FillRect,
+    GetClientRect,
+    GetDpiForSystem,
+    GetModuleHandleW,
+    GetWindowTextW,
+    Hwnd,
+    ICC_TAB_CLASSES,
+    IDC_ARROW,
+    IDC_AUTOSTART,
+    IDC_CLOSE_BTN,
+    IDC_COLOR_BTN,
+    IDC_COLOR_SWATCH,
+    IDC_FONT_BTN,
+    IDC_HINT_SHOW,
+    IDC_HINT_TEXT,
+    IDC_KB_SHOW,
+    IDC_MCP_AUTOSTART,
+    IDC_MCP_INSTALL,
+    IDC_MCP_RESTART,
+    IDC_MCP_SHOW,
+    IDC_MCP_STATUS,
+    IDC_MOVE_HINT,
+    IDC_MOVE_KB,
+    IDC_MOVE_MCP,
+    IDC_SAVE,
+    IDC_SCOPE_ADMIN,
+    IDC_SCOPE_USER,
+    IDC_SETTINGS_TAB,
+    IDC_SHORTCUT_CHK,
+    IDC_STARTPAD,
+    IDC_TASKBAR_SETTINGS,
+    IDC_UPDATE_CHECK,
+    InitCommonControlsEx,
+    InitCommonControlsExArg,
+    InvalidateRect,
+    LoadCursorW,
+    LogFontW,
+    Lresult,
+    MessageBoxW,
+    NmHdr,
+    Rect,
+    RegisterClassW,
+    SPI_GETWORKAREA,
+    SW_HIDE,
+    SW_SHOW,
+    SendMessageW,
+    SetBkColor,
+    SetForegroundWindow,
+    SetTextColor,
+    SetWindowTextW,
+    SetWindowTheme,
+    ShellExecuteW,
+    ShowWindow,
+    SystemParametersInfoW,
+    TCIF_TEXT,
+    TCM_GETCURSEL,
+    TCM_INSERTITEMW,
+    TCN_SELCHANGE,
+    TcItemW,
+    WM_CLOSE,
+    WM_COMMAND,
+    WM_CTLCOLORBTN,
+    WM_CTLCOLOREDIT,
+    WM_CTLCOLORSTATIC,
+    WM_DESTROY,
+    WM_ERASEBKGND,
+    WM_NOTIFY,
+    WM_SETTINGCHANGE,
+    WS_CAPTION,
+    WS_GROUP,
+    WS_SYSMENU,
+    WndClassW,
+};
+use crate::state::{Mode, save_settings, state};
+use crate::install::{apply_autostart, create_desktop_shortcut, shortcut_path};
+use crate::pad::{render_overlay, set_mode, swap_rb};
+use crate::mcp::{install_mcp, refresh_mcp_status, restart_mcp};
+use crate::updater::{check_update};
+use crate::ui::{
+    get_check,
+    make_control,
+    set_check,
+    set_dark_titlebar,
+    system_dark_mode,
+    theme_colors,
+    wide,
+};
 // ---------- 設定ウィンドウ ----------
 // 起動まわりの設定だけを扱う小さなウィンドウ (通常のコントロールで作る。
 // パッドは止めない: パッド経由のクリックでそのまま操作できる)
 
-pub(crate) static mut SETTINGS_HWND: Hwnd = 0;
+static mut SETTINGS_HWND: Hwnd = 0;
 
-pub(crate) struct SettingsUi {
+struct SettingsUi {
     pub(crate) tab: Hwnd,
     pub(crate) basic: Vec<Hwnd>,
     pub(crate) pad: Vec<Hwnd>,
@@ -46,13 +137,13 @@ pub(crate) struct SettingsUi {
     pub(crate) chk_mcp_autostart: Hwnd,
     pub(crate) font: isize,
 }
-pub(crate) static mut SETTINGS_UI: Option<SettingsUi> = None;
+static mut SETTINGS_UI: Option<SettingsUi> = None;
 pub(crate) static mut SETTINGS_MAIN: Hwnd = 0;
 
 /// 設定ウィンドウ全体へ現在のテーマを適用する (生成直後と OS の
 /// テーマ変更時)。背景ブラシ・タイトルバー・各コントロールのテーマを
 /// まとめて差し替える
-pub(crate) fn settings_apply_theme(hwnd: Hwnd) {
+fn settings_apply_theme(hwnd: Hwnd) {
     unsafe {
         let dark = system_dark_mode();
         let (bg, text) = theme_colors(dark);
@@ -85,7 +176,7 @@ pub(crate) fn settings_apply_theme(hwnd: Hwnd) {
 
 /// タブの出し分け (idx: 0 = 基本, 1 = パッド, 2 = MCP)。隠れた側の
 /// コントロールも値は保持されるので、保存は従来どおり全項目を読む
-pub(crate) fn settings_show_tab(idx: usize) {
+fn settings_show_tab(idx: usize) {
     if let Some(ui) = unsafe { SETTINGS_UI.as_ref() } {
         for &h in &ui.basic {
             unsafe { ShowWindow(h, if idx == 0 { SW_SHOW } else { SW_HIDE }) };
@@ -280,7 +371,7 @@ pub(crate) fn open_settings(main: Hwnd) {
     }
 }
 
-pub(crate) fn settings_save(hwnd: Hwnd) {
+fn settings_save(hwnd: Hwnd) {
     use touch_cursor::logic::Autostart;
     let ui = unsafe { SETTINGS_UI.as_ref() }.unwrap();
     let target = if !get_check(ui.chk_autostart) {

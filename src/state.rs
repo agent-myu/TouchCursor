@@ -1,9 +1,7 @@
 //! 状態 (State / 設定ファイルの読み書き) (main.rs から機械的に分割。振る舞い変更なし)
 
 use std::collections::HashMap;
-
-use crate::install::*;
-
+use crate::install::{exe_path_string};
 // ---------- 設定 ----------
 // 既定値と物差しは touch_cursor::logic が正 (単体テストの対象)
 

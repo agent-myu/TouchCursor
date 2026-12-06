@@ -1,15 +1,63 @@
 //! キャリブレーション (main.rs から機械的に分割。振る舞い変更なし)
-
-use crate::ffi::*;
-use crate::state::*;
-use crate::pad::*;
-use crate::ui::*;
-
+use crate::ffi::{
+    BeginPaint,
+    CreateFontW,
+    CreateSolidBrush,
+    CreateWindowExW,
+    DT_LEFT,
+    DT_WORDBREAK,
+    DefWindowProcW,
+    DeleteObject,
+    DestroyWindow,
+    DrawTextW,
+    EndPaint,
+    FillRect,
+    GetClientRect,
+    GetDpiForSystem,
+    GetModuleHandleW,
+    GetPointerInfo,
+    GetSysColor,
+    GetSystemMetrics,
+    GetTickCount64,
+    Hwnd,
+    IDC_ARROW,
+    IDC_CALIB_SAVE,
+    InvalidateRect,
+    LoadCursorW,
+    Lresult,
+    PT_MOUSE,
+    PT_TOUCH,
+    PaintStruct,
+    PointerInfo,
+    Rect,
+    RegisterClassW,
+    SW_SHOW,
+    ScreenToClient,
+    SelectObject,
+    SetBkMode,
+    SetForegroundWindow,
+    SetTextColor,
+    SetWindowPos,
+    ShowWindow,
+    WM_CLOSE,
+    WM_COMMAND,
+    WM_DESTROY,
+    WM_PAINT,
+    WM_POINTERDOWN,
+    WM_POINTERUP,
+    WM_POINTERUPDATE,
+    WS_CAPTION,
+    WS_SYSMENU,
+    WndClassW,
+};
+use crate::state::{Mode, save_settings, state};
+use crate::pad::{set_mode};
+use crate::ui::{make_control, wide};
 // ---------- キャリブレーション ----------
 // 実際にタップ/ダブルタップ/長押し/ドラッグをやってもらい、指の実測で
 // 仲裁ウィンドウ・長押し時間・ドラッグ開始量を決める。結果は TouchCursor.ini。
 
-pub(crate) struct Calib {
+struct Calib {
     pub(crate) main_hwnd: Hwnd,
     pub(crate) resume_pad: bool, // 開く前にパッドが出ていたか (閉じたら戻す)
     pub(crate) scale: f32,       // DPI 倍率 (描画と部品の拡大用)
@@ -44,11 +92,11 @@ pub(crate) struct Calib {
     pub(crate) new_tap_move: f32,
 }
 
-pub(crate) static mut CALIB: Option<Calib> = None;
-pub(crate) static mut CALIB_HWND: Hwnd = 0;
-pub(crate) static mut CALIB_CLASS_DONE: bool = false;
+static mut CALIB: Option<Calib> = None;
+static mut CALIB_HWND: Hwnd = 0;
+static mut CALIB_CLASS_DONE: bool = false;
 
-pub(crate) fn calib() -> &'static mut Calib {
+fn calib() -> &'static mut Calib {
     unsafe { CALIB.as_mut().expect("calib") }
 }
 
@@ -169,7 +217,7 @@ pub(crate) fn open_calibration(main: Hwnd) {
     }
 }
 
-pub(crate) fn calib_finish_step(c: &mut Calib) {
+fn calib_finish_step(c: &mut Calib) {
     // ステップ完了時の集計
     match c.step {
         2 => {
@@ -195,7 +243,7 @@ pub(crate) fn calib_finish_step(c: &mut Calib) {
     }
 }
 
-pub(crate) fn calib_pointer(hwnd: Hwnd, msg: u32, w: usize) {
+fn calib_pointer(hwnd: Hwnd, msg: u32, w: usize) {
     let pointer_id = (w & 0xFFFF) as u32;
     let mut info = PointerInfo::default();
     if unsafe { GetPointerInfo(pointer_id, &mut info) } == 0 {
@@ -344,12 +392,12 @@ pub(crate) fn calib_pointer(hwnd: Hwnd, msg: u32, w: usize) {
     unsafe { InvalidateRect(hwnd, std::ptr::null(), 1) };
 }
 
-pub(crate) fn calib_text(hdc: isize, text: &str, rect: &mut Rect) {
+fn calib_text(hdc: isize, text: &str, rect: &mut Rect) {
     let w = wide(text);
     unsafe { DrawTextW(hdc, w.as_ptr(), (w.len() - 1) as i32, rect, DT_LEFT | DT_WORDBREAK) };
 }
 
-pub(crate) fn calib_paint(hwnd: Hwnd) {
+fn calib_paint(hwnd: Hwnd) {
     unsafe {
         let mut ps = PaintStruct {
             hdc: 0,
@@ -428,7 +476,7 @@ pub(crate) fn calib_paint(hwnd: Hwnd) {
     }
 }
 
-pub(crate) unsafe extern "system" fn calib_wndproc(hwnd: Hwnd, msg: u32, w: usize, l: isize) -> Lresult {
+unsafe extern "system" fn calib_wndproc(hwnd: Hwnd, msg: u32, w: usize, l: isize) -> Lresult {
     match msg {
         WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP => {
             calib_pointer(hwnd, msg, w);

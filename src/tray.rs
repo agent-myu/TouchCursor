@@ -1,15 +1,56 @@
 //! トレイアイコン (main.rs から機械的に分割。振る舞い変更なし)
 
 use std::ffi::c_void;
-
-use crate::ffi::*;
-use crate::state::*;
-use crate::mcp::*;
-use crate::updater::*;
-use crate::ui::*;
-use crate::settings_ui::*;
-use crate::calib::*;
-
+use crate::ffi::{
+    AppendMenuW,
+    BitmapHdr,
+    CloseHandle,
+    CreateCompatibleDC,
+    CreateIconFromResourceEx,
+    CreateIconIndirect,
+    CreatePopupMenu,
+    DeleteDC,
+    DeleteObject,
+    DestroyMenu,
+    DestroyWindow,
+    DrawIconEx,
+    GetCurrentProcess,
+    GetCursorPos,
+    GetIconInfo,
+    GetObjectW,
+    GetTokenInformation,
+    Hwnd,
+    IDI_APPLICATION,
+    IconInfo,
+    LoadIconW,
+    MENU_CALIB,
+    MENU_MCP_START,
+    MENU_MCP_STOP,
+    MENU_QUIT,
+    MENU_SETTINGS,
+    MENU_UPDATE,
+    NIF_ICON,
+    NIF_MESSAGE,
+    NIF_TIP,
+    NIM_MODIFY,
+    NotifyIconDataW,
+    OpenProcessToken,
+    Point,
+    SelectObject,
+    SetForegroundWindow,
+    Shell_NotifyIconW,
+    TPM_BOTTOMALIGN,
+    TPM_RETURNCMD,
+    TPM_RIGHTALIGN,
+    TrackPopupMenu,
+    WM_TRAYICON,
+};
+use crate::state::{Mode, STATE, state};
+use crate::mcp::{launch_mcp, stop_mcp};
+use crate::updater::{check_update};
+use crate::ui::{wide};
+use crate::settings_ui::{open_settings};
+use crate::calib::{open_calibration};
 // ---------- アイコン ----------
 // 状態別アイコン (オン=オレンジ / オフ=グレー / 更新中=青)
 pub(crate) static ICON_ON: &[u8] = include_bytes!("../assets/icon.ico");
@@ -94,7 +135,7 @@ pub(crate) fn add_shield_badge(icon: isize) -> isize {
 }
 
 /// 現在のモードに合ったトレイアイコンのハンドル。
-pub(crate) fn tray_icon_handle() -> isize {
+fn tray_icon_handle() -> isize {
     unsafe {
         if STATE.is_some() {
             let st = state();

@@ -17,16 +17,82 @@ mod updater;
 mod ui;
 mod settings_ui;
 mod calib;
-
-use crate::ffi::*;
-use crate::state::*;
-use crate::install::*;
-use crate::pad::*;
-use crate::tray::*;
-use crate::mcp::*;
-use crate::ui::*;
-use crate::calib::*;
-
+use crate::ffi::{
+    BeginPaint,
+    CreateWindowExW,
+    DefWindowProcW,
+    DestroyWindow,
+    DispatchMessageW,
+    EndPaint,
+    GetMessageW,
+    GetModuleHandleW,
+    HOTKEY_QUIT,
+    HOTKEY_TOGGLE,
+    Hwnd,
+    IDC_ARROW,
+    IDI_APPLICATION,
+    LoadCursorW,
+    LoadIconW,
+    Lresult,
+    MOD_ALT,
+    MOD_CONTROL,
+    Msg,
+    NIM_ADD,
+    NIM_DELETE,
+    PaintStruct,
+    Point,
+    PostQuitMessage,
+    Rect,
+    RegisterClassW,
+    RegisterHotKey,
+    SetProcessDpiAwarenessContext,
+    SetTimer,
+    Shell_NotifyIconW,
+    TranslateMessage,
+    UnregisterHotKey,
+    VK_P,
+    VK_Q,
+    WM_CONTEXTMENU,
+    WM_DESTROY,
+    WM_HOTKEY,
+    WM_LBUTTONUP,
+    WM_PAINT,
+    WM_POINTERDOWN,
+    WM_POINTERUP,
+    WM_POINTERUPDATE,
+    WM_RBUTTONUP,
+    WM_TIMER,
+    WM_TRAYICON,
+    WS_EX_LAYERED,
+    WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST,
+    WS_POPUP,
+    WndClassW,
+};
+use crate::state::{Mode, STATE, State, load_settings, settings_path, state};
+use crate::install::{acquire_instance_lock, bootstrap, run_schtasks};
+use crate::pad::{
+    on_click_timer,
+    on_hole_timer,
+    on_pointer,
+    on_post_up_timer,
+    on_timer,
+    set_mode,
+};
+use crate::tray::{
+    ICON_OFF,
+    ICON_ON,
+    ICON_UPD,
+    add_shield_badge,
+    is_elevated,
+    load_ico,
+    tray_data,
+    tray_menu,
+};
+use crate::mcp::{launch_mcp, watch_mcp};
+use crate::ui::{wide};
+use crate::calib::{open_calibration};
 // ---------- ウィンドウプロシージャ ----------
 unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w: usize, l: isize) -> Lresult {
     match msg {

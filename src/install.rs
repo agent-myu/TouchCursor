@@ -2,11 +2,33 @@
 
 use std::ffi::c_void;
 use std::os::windows::process::CommandExt;
-
-use crate::ffi::*;
-use crate::ui::*;
-
-pub(crate) const ERROR_ALREADY_EXISTS: u32 = 183;
+use crate::ffi::{
+    CREATE_NO_WINDOW,
+    CloseHandle,
+    CoCreateInstance,
+    CoInitializeEx,
+    CoTaskMemFree,
+    CoUninitialize,
+    CreateMutexW,
+    ERROR_ALREADY_EXISTS,
+    GetExitCodeProcess,
+    GetLastError,
+    GetModuleFileNameW,
+    Guid,
+    HKEY_CURRENT_USER,
+    KEY_SET_VALUE,
+    REG_SZ,
+    RegCloseKey,
+    RegDeleteValueW,
+    RegOpenKeyExW,
+    RegSetValueExW,
+    SHGetKnownFolderPath,
+    ShellExecuteExW,
+    ShellExecuteInfoW,
+    Sleep,
+    WaitForSingleObject,
+};
+use crate::ui::{wide};
 pub(crate) static mut MUTEX_HANDLE: isize = 0;
 
 /// 二重起動チェック。アップデートの引き継ぎ直後は旧プロセスが
@@ -37,19 +59,19 @@ pub(crate) fn exe_path_string() -> String {
 
 // ---------- 配置 (AppData への自己展開) とショートカット ----------
 
-pub(crate) fn install_dir() -> std::path::PathBuf {
+fn install_dir() -> std::path::PathBuf {
     let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".to_string());
     std::path::PathBuf::from(base).join("TouchCursor")
 }
 
-pub(crate) const FOLDERID_DESKTOP: Guid = Guid {
+const FOLDERID_DESKTOP: Guid = Guid {
     d1: 0xB4BFCC3A,
     d2: 0xDB2C,
     d3: 0x424C,
     d4: [0xB0, 0x29, 0x7F, 0xE9, 0x9A, 0x87, 0xC6, 0x41],
 };
 
-pub(crate) fn desktop_dir() -> std::path::PathBuf {
+fn desktop_dir() -> std::path::PathBuf {
     unsafe {
         let mut ptr: *mut u16 = std::ptr::null_mut();
         let hr = SHGetKnownFolderPath(&FOLDERID_DESKTOP, 0, 0, &mut ptr);
@@ -67,19 +89,19 @@ pub(crate) fn desktop_dir() -> std::path::PathBuf {
     std::path::PathBuf::from(home).join("Desktop")
 }
 
-pub(crate) const CLSID_SHELL_LINK: Guid = Guid {
+const CLSID_SHELL_LINK: Guid = Guid {
     d1: 0x00021401,
     d2: 0,
     d3: 0,
     d4: [0xC0, 0, 0, 0, 0, 0, 0, 0x46],
 };
-pub(crate) const IID_ISHELL_LINK_W: Guid = Guid {
+const IID_ISHELL_LINK_W: Guid = Guid {
     d1: 0x000214F9,
     d2: 0,
     d3: 0,
     d4: [0xC0, 0, 0, 0, 0, 0, 0, 0x46],
 };
-pub(crate) const IID_IPERSIST_FILE: Guid = Guid {
+const IID_IPERSIST_FILE: Guid = Guid {
     d1: 0x0000010B,
     d2: 0,
     d3: 0,
@@ -88,7 +110,7 @@ pub(crate) const IID_IPERSIST_FILE: Guid = Guid {
 
 /// デスクトップに TouchCursor.lnk を作る (IShellLink)。
 /// パッドの COM 利用と同じ素朴な vtable 呼び出しで済ませる
-pub(crate) fn create_desktop_shortcut_for(exe: &str) -> bool {
+fn create_desktop_shortcut_for(exe: &str) -> bool {
     unsafe {
         let hr = CoInitializeEx(std::ptr::null_mut(), 0x2); // APARTMENTTHREADED
         let should_uninit = hr == 0 || hr == 1;
@@ -154,7 +176,7 @@ pub(crate) fn shortcut_path() -> std::path::PathBuf {
 }
 
 /// ini の version= 行だけを書き換える (他の行はそのまま残す)
-pub(crate) fn set_ini_version(dir: &std::path::Path, ver: &str) {
+fn set_ini_version(dir: &std::path::Path, ver: &str) {
     let path = dir.join("TouchCursor.ini");
     let text = std::fs::read_to_string(&path).unwrap_or_default();
     let mut lines: Vec<&str> = text.lines().filter(|l| !l.starts_with("version=")).collect();
@@ -233,13 +255,10 @@ pub(crate) fn bootstrap() -> bool {
 // ユーザー権限: HKCU の Run キー (昇格なし)
 // 管理者権限: タスクスケジューラ (Run キーからは昇格起動できないため)。
 //   登録・解除は UAC で自分自身を昇格実行して行う (--autostart-admin)
-pub(crate) const RUN_KEY_PATH: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-pub(crate) const AUTOSTART_NAME: &str = "touch-cursor";
-pub(crate) const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as i32 as isize;
-pub(crate) const KEY_SET_VALUE: u32 = 0x0002;
-pub(crate) const REG_SZ: u32 = 1;
+const RUN_KEY_PATH: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const AUTOSTART_NAME: &str = "touch-cursor";
 
-pub(crate) fn set_user_run(on: bool) -> bool {
+fn set_user_run(on: bool) -> bool {
     let sub = wide(RUN_KEY_PATH);
     let name = wide(AUTOSTART_NAME);
     unsafe {
@@ -283,7 +302,7 @@ pub(crate) fn run_schtasks(on: bool, exe: &str) -> i32 {
 }
 
 /// 自分自身を UAC 昇格で起動し、タスクスケジューラ登録/解除をやらせて待つ
-pub(crate) fn elevate_autostart(on: bool) -> bool {
+fn elevate_autostart(on: bool) -> bool {
     let exe = exe_path_string();
     let file = wide(&exe);
     let verb = wide("runas");
