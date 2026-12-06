@@ -110,6 +110,12 @@ pub fn clamp_settings(s: &mut Settings) {
     s.tap_max_move_px = s.tap_max_move_px.clamp(10.0, 80.0);
 }
 
+/// f32 のパース。`"NaN"` / `"inf"` は f32 として解釈できてしまうが、
+/// 設定値としては受理しない (NaN は clamp を素通りして状態を汚すため)
+fn parse_finite_f32(s: &str) -> Option<f32> {
+    s.parse::<f32>().ok().filter(|v| v.is_finite())
+}
+
 /// ini テキストを解釈する。既定値から始め、知っているキーだけ上書きし、
 /// 解釈できない行・値は黙って無視する (手書き編集で壊れないように)。
 pub fn parse_settings(text: &str) -> Settings {
@@ -131,12 +137,12 @@ pub fn parse_settings(text: &str) -> Settings {
                 }
             }
             "gain" => {
-                if let Ok(v) = val.parse() {
+                if let Some(v) = parse_finite_f32(val) {
                     s.gain = v;
                 }
             }
             "tap_max_move_px" => {
-                if let Ok(v) = val.parse() {
+                if let Some(v) = parse_finite_f32(val) {
                     s.tap_max_move_px = v;
                 }
             }
@@ -183,7 +189,7 @@ pub fn parse_settings(text: &str) -> Settings {
             }
             "kb_pos" => {
                 if let Some((a, b)) = val.split_once(',') {
-                    if let (Ok(x), Ok(y)) = (a.parse(), b.parse()) {
+                    if let (Some(x), Some(y)) = (parse_finite_f32(a), parse_finite_f32(b)) {
                         s.kb_fx = x;
                         s.kb_fy = y;
                     }
@@ -191,7 +197,7 @@ pub fn parse_settings(text: &str) -> Settings {
             }
             "mcp_pos" => {
                 if let Some((a, b)) = val.split_once(',') {
-                    if let (Ok(x), Ok(y)) = (a.parse(), b.parse()) {
+                    if let (Some(x), Some(y)) = (parse_finite_f32(a), parse_finite_f32(b)) {
                         s.mcp_fx = x;
                         s.mcp_fy = y;
                     }
@@ -199,7 +205,7 @@ pub fn parse_settings(text: &str) -> Settings {
             }
             "hint_pos" => {
                 if let Some((a, b)) = val.split_once(',') {
-                    if let (Ok(x), Ok(y)) = (a.parse(), b.parse()) {
+                    if let (Some(x), Some(y)) = (parse_finite_f32(a), parse_finite_f32(b)) {
                         s.hint_fx = x;
                         s.hint_fy = y;
                     }
@@ -393,6 +399,28 @@ mod tests {
         assert!(parse_settings("start_pad=1\n").start_pad);
         assert!(!parse_settings("start_pad=0\n").start_pad);
         assert!(!parse_settings("").start_pad);
+    }
+
+    #[test]
+    fn parse_rejects_non_finite_floats() {
+        // "NaN" / "inf" は f32 として解釈できてしまうが、設定値としては
+        // 受理せず既定値のままにする (NaN は clamp を素通りするため)
+        let d = Settings::default();
+        let s = parse_settings("gain=NaN\ntap_max_move_px=inf\n");
+        assert_eq!(s.gain, d.gain);
+        assert_eq!(s.tap_max_move_px, d.tap_max_move_px);
+        let s = parse_settings("gain=-inf\ntap_max_move_px=NaN\n");
+        assert_eq!(s.gain, d.gain);
+        assert_eq!(s.tap_max_move_px, d.tap_max_move_px);
+        // 座標は片方でも非有限なら組ごと無視する
+        let s = parse_settings("kb_pos=NaN,0.5\nmcp_pos=0.5,inf\nhint_pos=-inf,0.5\n");
+        assert_eq!((s.kb_fx, s.kb_fy), (d.kb_fx, d.kb_fy));
+        assert_eq!((s.mcp_fx, s.mcp_fy), (d.mcp_fx, d.mcp_fy));
+        assert_eq!((s.hint_fx, s.hint_fy), (d.hint_fx, d.hint_fy));
+        // 有限値は従来どおり通る
+        let s = parse_settings("gain=2.0\nkb_pos=0.25,0.75\n");
+        assert_eq!(s.gain, 2.0);
+        assert_eq!((s.kb_fx, s.kb_fy), (0.25, 0.75));
     }
 
     #[test]

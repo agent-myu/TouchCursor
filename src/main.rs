@@ -899,8 +899,9 @@ struct State {
 
 /// カーソル周りに小さな穴を常時開ける。下のアプリへマウス移動
 /// (ホバー) とクリックを通すため。数pxの移動では張り替えない。
-fn apply_hole(hwnd: Hwnd, force: bool) {
-    let st = state();
+/// State は引数で受け取る (呼び出し側が借用を持ったまま state() を
+/// 取り直す形にしないため)
+fn apply_hole(st: &mut State, hwnd: Hwnd, force: bool) {
     let (cx, cy) = (st.cursor_x.round() as i32, st.cursor_y.round() as i32);
     if !force && (cx - st.hole_cx).abs() < 3 && (cy - st.hole_cy).abs() < 3 {
         return;
@@ -937,7 +938,7 @@ fn on_hole_timer(hwnd: Hwnd) {
     {
         st.cursor_x = pt.x as f32;
         st.cursor_y = pt.y as f32;
-        apply_hole(hwnd, false);
+        apply_hole(st, hwnd, false);
     }
 }
 
@@ -979,8 +980,10 @@ fn btn_rect() -> Rect {
     let (waw, wah) = (wa.right - wa.left, wa.bottom - wa.top);
     let mut left = wa.left + (st.kb_fx * waw as f32).round() as i32;
     let mut top = wa.top + (st.kb_fy * wah as f32).round() as i32;
-    left = left.clamp(wa.left, wa.right - BTN_SIZE);
-    top = top.clamp(wa.top, wa.bottom - BTN_SIZE);
+    // 作業領域がボタンより小さい異常時でも clamp が min > max で
+    // パニックしないよう、hint_box と同じガードを入れる
+    left = left.clamp(wa.left, (wa.right - BTN_SIZE).max(wa.left));
+    top = top.clamp(wa.top, (wa.bottom - BTN_SIZE).max(wa.top));
     Rect {
         left,
         top,
@@ -1028,7 +1031,8 @@ fn hint_box() -> Rect {
     let st = state();
     let wa = screen_rect();
     let fh = hint_font_height();
-    let bw = measure_hint_text(&st.hint_text, fh, 400) + fh * 2;
+    // 幅の計測は描画時 (render_overlay) と同じ太さで測る
+    let bw = measure_hint_text(&st.hint_text, fh, if st.hint_font_bold { 700 } else { 400 }) + fh * 2;
     let bh = fh * 2;
     let (waw, wah) = (wa.right - wa.left, wa.bottom - wa.top);
     let mut left = if st.hint_fx < 0.0 {
@@ -1074,8 +1078,8 @@ fn send_mouse(dx: i32, dy: i32, data: i32, flags: u32) {
 
 /// 左ボタンの押下/解放だけを送る (D&D 用)。
 /// 配送はカーソル周りの常駐の穴 (apply_hole) 経由。
-fn mouse_left(hwnd: Hwnd, down: bool) {
-    apply_hole(hwnd, true);
+fn mouse_left(st: &mut State, hwnd: Hwnd, down: bool) {
+    apply_hole(st, hwnd, true);
     send_mouse(0, 0, 0, if down { MOUSEEVENTF_LEFTDOWN } else { MOUSEEVENTF_LEFTUP });
     unsafe { Sleep(10) };
 }
@@ -1083,13 +1087,13 @@ fn mouse_left(hwnd: Hwnd, down: bool) {
 
 /// クリックはカーソル周りの常駐の穴を通して下のアプリへ届ける。
 /// オーバーレイ自体は表示したままなのでチラつかない。
-fn click(hwnd: Hwnd, right: bool) {
+fn click(st: &mut State, hwnd: Hwnd, right: bool) {
     let (down, up) = if right {
         (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP)
     } else {
         (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP)
     };
-    apply_hole(hwnd, true);
+    apply_hole(st, hwnd, true);
     send_mouse(0, 0, 0, down);
     unsafe { Sleep(10) };
     send_mouse(0, 0, 0, up);
@@ -1394,8 +1398,8 @@ fn mcp_rect() -> Rect {
         let (waw, wah) = (wa.right - wa.left, wa.bottom - wa.top);
         let mut left = wa.left + (st.mcp_fx * waw as f32).round() as i32;
         let mut top = wa.top + (st.mcp_fy * wah as f32).round() as i32;
-        left = left.clamp(wa.left, wa.right - BTN_SIZE);
-        top = top.clamp(wa.top, wa.bottom - BTN_SIZE);
+        left = left.clamp(wa.left, (wa.right - BTN_SIZE).max(wa.left));
+        top = top.clamp(wa.top, (wa.bottom - BTN_SIZE).max(wa.top));
         return Rect { left, top, right: left + BTN_SIZE, bottom: top + BTN_SIZE };
     }
     let kr = kb_rect();
@@ -1637,12 +1641,15 @@ fn set_mode(hwnd: Hwnd, mode: Mode) {
                 ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                 st.hole_cx = -10000;
                 st.hole_cy = -10000;
-                apply_hole(hwnd, true);
+                apply_hole(st, hwnd, true);
                 // 物理タッチパッド等で実カーソルだけが動いても、穴が
                 // 追従するよう見張る (タイマ 7)
                 SetTimer(hwnd, 7, 50, 0);
             }
             Mode::Hidden => {
+                // 移動モードの対象も畳む (残すと次回表示時に移動モードの
+                // ままになってしまう)
+                st.edit_target = 0;
                 KillTimer(hwnd, 7);
                 SetWindowRgn(hwnd, 0, 1);
                 ShowWindow(hwnd, SW_HIDE);
@@ -1723,7 +1730,7 @@ fn move_pointer(hwnd: Hwnd, msg: u32, x: f32, y: f32, now: u64) {
                 st.hint_fx = (st.hint_fx + dx * gain / (sr.right - sr.left) as f32).clamp(0.0, 1.0);
                 st.hint_fy = (st.hint_fy + dy * gain / (sr.bottom - sr.top) as f32).clamp(0.0, 1.0);
             }
-            if now - st.edit_last_render >= 16 {
+            if now.saturating_sub(st.edit_last_render) >= 16 {
                 st.edit_last_render = now;
                 render_overlay(hwnd);
             }
@@ -1790,75 +1797,90 @@ fn contact_down(hwnd: Hwnd, id: u32, x: f32, y: f32, now: u64) {
         // 枠も掴める。即押下は、押下位置がずれる問題への対症療法だった
     }
     st.contacts.insert(id, Contact { x, y, moved: 0.0 });
-    // 2本指になったらスクロール操作なので、保留中のクリックは確定させる
-    if st.contacts.len() == 2 {
+    // 2本指になったらスクロール操作なので、保留中のクリックは確定させる。
+    // 本数の記録を先に済ませ、flush へは st をそのまま渡す (借用を持った
+    // まま state() を取り直す呼び出しにしないため)
+    let two_fingers = st.contacts.len() == 2;
+    if two_fingers {
         st.deadzone = false;
-        flush_pending_click(hwnd);
     }
     let n = st.contacts.len();
     if n > st.session_max_contacts {
         st.session_max_contacts = n;
+    }
+    if two_fingers {
+        flush_pending_click(st, hwnd);
     }
 }
 
 fn contact_move(hwnd: Hwnd, id: u32, x: f32, y: f32) {
     let st = state();
     let n = st.contacts.len();
-    if let Some(c) = st.contacts.get_mut(&id) {
+    // 接触の更新はここで終え、get_mut の借用を手放してから先へ進む。
+    // 以後のヘルパ (apply_hole 等) へは st を引数で渡すので、借用を
+    // 持ったまま state() を取り直す呼び出しは無い
+    let Some((dx, dy, moved)) = st.contacts.get_mut(&id).map(|c| {
         let dx = x - c.x;
         let dy = y - c.y;
         c.moved += dx.abs() + dy.abs();
-        if touch_cursor::logic::exceeds_deadzone(c.moved, st.tap_max_move) {
-            st.session_moved = true;
-        }
+        let moved = c.moved;
         c.x = x;
         c.y = y;
-        if st.mode == Mode::Pad && !st.session_consumed {
-            if n == 1 {
-                // デッドゾーン: キャリブレーションで決めた閾値までは
-                // タッチ中のブレを無視してカーソルを動かさない。超えたら
-                // 「狙った点」のまま (2回目なら押下してドラッグ開始)。
-                // 溜めた移動は捨てる (先に動かしてから掴むと狙いがズレる)
-                if st.deadzone {
-                    if touch_cursor::logic::exceeds_deadzone(c.moved, st.tap_max_move) {
-                        st.deadzone = false;
-                        if !st.dragging && st.drag_armed {
-                            st.dragging = true;
-                            clear_pending(hwnd); // ドラッグ確定: 保留中のクリックは捨てる
-                            mouse_left(hwnd, true);
-                        }
-                    }
-                } else {
-                    // 位置は自前で小数部まで積算し、SendInput の絶対座標で注入する。
-                    // - 相対 SendInput はポインタ加速+丸めで感触が崩れた
-                    // - SetCursorPos はタッチ中にカーソルが隠れて見えなかった
-                    // 絶対座標ならマウス入力扱いでカーソルが表示され続け、加速もない。
-                    let (sw, sh) = unsafe { (GetSystemMetrics(0), GetSystemMetrics(1)) };
-                    st.cursor_x = (st.cursor_x + dx * st.gain).clamp(0.0, (sw - 1) as f32);
-                    st.cursor_y = (st.cursor_y + dy * st.gain).clamp(0.0, (sh - 1) as f32);
-                    let nx = (st.cursor_x * 65535.0 / (sw - 1) as f32).round() as i32;
-                    let ny = (st.cursor_y * 65535.0 / (sh - 1) as f32).round() as i32;
-                    send_mouse(nx, ny, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE);
-                    apply_hole(hwnd, false); // 穴をカーソルに追随させる (ホバー/ホイール用)
-                    // ドラッグ開始は (a) ダブルタップの2回目を保持して動かす方式のみ
-                    // ((b)「止めてから動く」は v0.7.4 で廃止。右クリックとの競合と
-                    // 枠掴みのクセの原因だったため)
-                    if !st.dragging && touch_cursor::logic::exceeds_deadzone(c.moved, st.tap_max_move) && st.drag_armed {
+        (dx, dy, moved)
+    }) else {
+        return;
+    };
+    if touch_cursor::logic::exceeds_deadzone(moved, st.tap_max_move) {
+        st.session_moved = true;
+    }
+    if st.mode == Mode::Pad && !st.session_consumed {
+        if n == 1 {
+            // デッドゾーン: キャリブレーションで決めた閾値までは
+            // タッチ中のブレを無視してカーソルを動かさない。超えたら
+            // 「狙った点」のまま (2回目なら押下してドラッグ開始)。
+            // 溜めた移動は捨てる (先に動かしてから掴むと狙いがズレる)
+            if st.deadzone {
+                if touch_cursor::logic::exceeds_deadzone(moved, st.tap_max_move) {
+                    st.deadzone = false;
+                    if !st.dragging && st.drag_armed {
                         st.dragging = true;
-                        clear_pending(hwnd); // ドラッグ確定: 保留中のクリックは捨てる
-                        mouse_left(hwnd, true);
+                        clear_pending(st, hwnd); // ドラッグ確定: 保留中のクリックは捨てる
+                        mouse_left(st, hwnd, true);
                     }
                 }
-            } else if n == 2 {
-                st.wheel_acc += dy / 2.0;
-                while st.wheel_acc <= -WHEEL_STEP_PX {
-                    send_mouse(0, 0, WHEEL_DELTA, MOUSEEVENTF_WHEEL);
-                    st.wheel_acc += WHEEL_STEP_PX;
+            } else {
+                // 位置は自前で小数部まで積算し、SendInput の絶対座標で注入する。
+                // - 相対 SendInput はポインタ加速+丸めで感触が崩れた
+                // - SetCursorPos はタッチ中にカーソルが隠れて見えなかった
+                // 絶対座標ならマウス入力扱いでカーソルが表示され続け、加速もない。
+                let (sw, sh) = unsafe { (GetSystemMetrics(0), GetSystemMetrics(1)) };
+                if sw <= 1 || sh <= 1 {
+                    return; // 画面サイズが取れない異常時は座標計算をしない
                 }
-                while st.wheel_acc >= WHEEL_STEP_PX {
-                    send_mouse(0, 0, -WHEEL_DELTA, MOUSEEVENTF_WHEEL);
-                    st.wheel_acc -= WHEEL_STEP_PX;
+                st.cursor_x = (st.cursor_x + dx * st.gain).clamp(0.0, (sw - 1) as f32);
+                st.cursor_y = (st.cursor_y + dy * st.gain).clamp(0.0, (sh - 1) as f32);
+                let nx = (st.cursor_x * 65535.0 / (sw - 1) as f32).round() as i32;
+                let ny = (st.cursor_y * 65535.0 / (sh - 1) as f32).round() as i32;
+                send_mouse(nx, ny, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE);
+                apply_hole(st, hwnd, false); // 穴をカーソルに追随させる (ホバー/ホイール用)
+                // ドラッグ開始は (a) ダブルタップの2回目を保持して動かす方式のみ
+                // ((b)「止めてから動く」は v0.7.4 で廃止。右クリックとの競合と
+                // 枠掴みのクセの原因だったため)
+                if !st.dragging && touch_cursor::logic::exceeds_deadzone(moved, st.tap_max_move) && st.drag_armed {
+                    st.dragging = true;
+                    clear_pending(st, hwnd); // ドラッグ確定: 保留中のクリックは捨てる
+                    mouse_left(st, hwnd, true);
                 }
+            }
+        } else if n == 2 {
+            st.wheel_acc += dy / 2.0;
+            while st.wheel_acc <= -WHEEL_STEP_PX {
+                send_mouse(0, 0, WHEEL_DELTA, MOUSEEVENTF_WHEEL);
+                st.wheel_acc += WHEEL_STEP_PX;
+            }
+            while st.wheel_acc >= WHEEL_STEP_PX {
+                send_mouse(0, 0, -WHEEL_DELTA, MOUSEEVENTF_WHEEL);
+                st.wheel_acc -= WHEEL_STEP_PX;
             }
         }
     }
@@ -1868,6 +1890,9 @@ fn contact_move(hwnd: Hwnd, id: u32, x: f32, y: f32) {
 fn reassert_cursor() {
     let st = state();
     let (sw, sh) = unsafe { (GetSystemMetrics(0), GetSystemMetrics(1)) };
+    if sw <= 1 || sh <= 1 {
+        return; // 画面サイズが取れない異常時は座標計算をしない
+    }
     let nx = (st.cursor_x * 65535.0 / (sw - 1) as f32).round() as i32;
     let ny = (st.cursor_y * 65535.0 / (sh - 1) as f32).round() as i32;
     send_mouse(nx, ny, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE);
@@ -1904,27 +1929,26 @@ fn contact_up(hwnd: Hwnd, id: u32, now: u64) {
     if st.dragging {
         // D&D 終了: 左ボタンを解放
         st.dragging = false;
-        mouse_left(hwnd, false);
+        mouse_left(st, hwnd, false);
         return;
     }
     if st.session_consumed {
         return;
     }
-    let held = now - st.session_start;
+    let held = now.saturating_sub(st.session_start);
     if st.mode == Mode::Pad
         && touch_cursor::logic::is_tap(held, st.session_moved, st.session_max_contacts)
     {
         if st.drag_armed {
             // 2回目もタップだった = ダブルクリックとして2回まとめて送る
             // (1回目を保留していたので、ここで初めて両方届く)
-            clear_pending(hwnd);
-            click(hwnd, false);
-            click(hwnd, false);
+            clear_pending(st, hwnd);
+            click(st, hwnd, false);
+            click(st, hwnd, false);
         } else {
             // クリックは即送らず保留し、ダブルタップ (ドラッグ/ダブル
             // クリック) か単独クリックかを仲裁する (タッチパッドと同じ方式)。
             // 即送りすると2回目の押下がダブルクリックに化けるため
-            let st = state();
             st.pending_click = true;
             st.pending_deadline = now + st.arb_window;
             unsafe { SetTimer(hwnd, 2, 40, 0) };
@@ -1932,21 +1956,20 @@ fn contact_up(hwnd: Hwnd, id: u32, now: u64) {
     } else if st.pending_click {
         // 2回目を長く押して離した等、タップにもドラッグにもならなかった
         // 場合は、保留中の1回目を単独クリックとして確定させる
-        flush_pending_click(hwnd);
+        flush_pending_click(st, hwnd);
     }
 }
 
 // ---------- クリック仲裁 ----------
-fn clear_pending(hwnd: Hwnd) {
-    let st = state();
+fn clear_pending(st: &mut State, hwnd: Hwnd) {
     st.pending_click = false;
     unsafe { KillTimer(hwnd, 2) };
 }
 
-fn flush_pending_click(hwnd: Hwnd) {
-    if state().pending_click {
-        clear_pending(hwnd);
-        click(hwnd, false);
+fn flush_pending_click(st: &mut State, hwnd: Hwnd) {
+    if st.pending_click {
+        clear_pending(st, hwnd);
+        click(st, hwnd, false);
     }
 }
 
@@ -1959,7 +1982,7 @@ fn on_click_timer(hwnd: Hwnd) {
         return;
     }
     if st.pending_click && now >= st.pending_deadline {
-        flush_pending_click(hwnd);
+        flush_pending_click(st, hwnd);
     } else if !st.pending_click {
         unsafe { KillTimer(hwnd, 2) };
     }
@@ -1978,11 +2001,11 @@ fn on_timer(hwnd: Hwnd) {
         return;
     }
     if st.contacts.len() == 1 {
-        if now - st.session_start >= st.longpress_ms {
+        if now.saturating_sub(st.session_start) >= st.longpress_ms {
             let c = st.contacts.values().next().unwrap();
             if !touch_cursor::logic::exceeds_deadzone(c.moved, st.tap_max_move) {
                 st.session_consumed = true;
-                click(hwnd, true);
+                click(st, hwnd, true);
             }
         }
     }
@@ -2163,7 +2186,9 @@ fn curl_err(prefix: &str, out: &std::process::Output) -> String {
     if e.is_empty() {
         format!("{} (curl 終了コード: {:?})", prefix, out.status.code())
     } else {
-        format!("{}\n{}", prefix, &e[..e.len().min(200)])
+        // バイト単位で切るとマルチバイト文字の途中でパニックするため文字数で切る
+        let head: String = e.chars().take(200).collect();
+        format!("{}\n{}", prefix, head)
     }
 }
 
@@ -2190,6 +2215,10 @@ fn install_mcp(hwnd: Hwnd) {
     let out = std::process::Command::new("curl.exe")
         .args([
             "-fsSL",
+            "--connect-timeout",
+            "10",
+            "--max-time",
+            "60",
             "-o",
             "NUL",
             "-w",
@@ -2245,7 +2274,7 @@ fn install_mcp(hwnd: Hwnd) {
     let _ = std::fs::create_dir_all(&dir);
     let zip = dir.join("TouchCursorMCP.zip");
     let dl = std::process::Command::new("curl.exe")
-        .args(["-fsSL", "-o", zip.to_str().unwrap_or(""), &url])
+        .args(["-fsSL", "--connect-timeout", "10", "--max-time", "60", "-o", zip.to_str().unwrap_or(""), &url])
         .creation_flags(CREATE_NO_WINDOW)
         .output();
     match dl {
@@ -2310,6 +2339,10 @@ fn check_update(hwnd: Hwnd) {
     let out = std::process::Command::new("curl.exe")
         .args([
             "-fsSL",
+            "--connect-timeout",
+            "10",
+            "--max-time",
+            "60",
             "-o",
             "NUL",
             "-w",
@@ -2362,7 +2395,7 @@ fn check_update(hwnd: Hwnd) {
     let _ = std::fs::create_dir_all(&dir);
     let zip = dir.join("TouchCursor.zip");
     let dl = std::process::Command::new("curl.exe")
-        .args(["-fsSL", "-o", zip.to_str().unwrap_or(""), &url])
+        .args(["-fsSL", "--connect-timeout", "10", "--max-time", "60", "-o", zip.to_str().unwrap_or(""), &url])
         .creation_flags(CREATE_NO_WINDOW)
         .output();
     match dl {
@@ -2390,7 +2423,10 @@ fn check_update(hwnd: Hwnd) {
     let new_exe = dir.join("TouchCursor.exe");
     let cur_exe = match std::env::current_exe() {
         Ok(p) => p,
-        Err(_) => return,
+        Err(_) => {
+            refresh_tray_icon(hwnd);
+            return;
+        }
     };
     let old_exe = cur_exe.with_extension("old");
     let _ = std::fs::remove_file(&old_exe);
@@ -2413,7 +2449,9 @@ fn check_update(hwnd: Hwnd) {
         }
     }
     let _ = std::process::Command::new(&cur_exe).spawn();
-    unsafe { PostQuitMessage(0) };
+    // PostQuitMessage を直接呼ばず DestroyWindow 経由で終える
+    // (WM_DESTROY 側のトレイアイコン削除とホットキー解除を通すため)
+    unsafe { DestroyWindow(hwnd) };
 }
 
 // ---------- ウィンドウプロシージャ ----------
@@ -2665,10 +2703,11 @@ struct SettingsUi {
 }
 static mut SETTINGS_UI: Option<SettingsUi> = None;
 static mut SETTINGS_MAIN: Hwnd = 0;
-/// 設定ウィンドウ用に DPI スケールして作ったフォント (make_control が使う)
-static mut UI_FONT: isize = 0;
 
-fn make_control(parent: Hwnd, class: &str, text: &str, style: u32, x: i32, y: i32, w: i32, h: i32, id: usize) -> Hwnd {
+/// コントロールを作る。font は呼び出し側 (設定/キャリブレーション) が
+/// DPI スケールして作ったフォントで、窓ごとに所有する (共有グローバルは
+/// 両窓の同時開閉で干渉するため廃止)。0 ならシステム既定を使う
+fn make_control(parent: Hwnd, class: &str, text: &str, style: u32, x: i32, y: i32, w: i32, h: i32, id: usize, font: isize) -> Hwnd {
     let class_w = wide(class);
     let text_w = wide(text);
     unsafe {
@@ -2688,7 +2727,7 @@ fn make_control(parent: Hwnd, class: &str, text: &str, style: u32, x: i32, y: i3
         );
         // DEFAULT_GUI_FONT は DPI で伸びないので、スケール済みフォントが
         // 用意されていればそちらを使う
-        let font = if UI_FONT != 0 { UI_FONT } else { GetStockObject(17) };
+        let font = if font != 0 { font } else { GetStockObject(17) };
         SendMessageW(c, WM_SETFONT, font as usize, 1);
         c
     }
@@ -2818,12 +2857,12 @@ fn open_settings(main: Hwnd) {
         }
         SETTINGS_HWND = hwnd;
         SETTINGS_MAIN = main;
-        UI_FONT = CreateFontW(-sc(12), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 0, 0, wide("Yu Gothic UI").as_ptr());
+        let ui_font = CreateFontW(-sc(12), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 0, 0, wide("Yu Gothic UI").as_ptr());
         // タブはツマミの帯だけを本物のタブコントロールにし、中身は窓の
         // 地の上に直接置く (タブのページ色とラベル色がずれて帯になるのを
         // 避け、背景を窓の単一色で統一するため)
         InitCommonControlsEx(&InitCommonControlsExArg { size: std::mem::size_of::<InitCommonControlsExArg>() as u32, icc: ICC_TAB_CLASSES });
-        let tab = make_control(hwnd, "SysTabControl32", "", 0, sc(8), sc(8), sc(488), sc(34), IDC_SETTINGS_TAB);
+        let tab = make_control(hwnd, "SysTabControl32", "", 0, sc(8), sc(8), sc(488), sc(34), IDC_SETTINGS_TAB, ui_font);
         for (i, label) in ["基本", "パッド", "MCP"].iter().enumerate() {
             let text = wide(label);
             let item = TcItemW { mask: TCIF_TEXT, state: 0, state_mask: 0, text: text.as_ptr() as *mut u16, cch_text_max: 0, image: -1, lparam: 0 };
@@ -2834,50 +2873,50 @@ fn open_settings(main: Hwnd) {
         let mut pad: Vec<Hwnd> = Vec::new();
         let mut mcp: Vec<Hwnd> = Vec::new();
         // --- 基本タブ ---
-        let chk_shortcut = make_control(hwnd, "BUTTON", "デスクトップにショートカットを作成する", BS_AUTOCHECKBOX, sc(16), sc(cy), sc(460), sc(24), IDC_SHORTCUT_CHK);
+        let chk_shortcut = make_control(hwnd, "BUTTON", "デスクトップにショートカットを作成する", BS_AUTOCHECKBOX, sc(16), sc(cy), sc(460), sc(24), IDC_SHORTCUT_CHK, ui_font);
         basic.push(chk_shortcut);
-        let chk_autostart = make_control(hwnd, "BUTTON", "Windows の起動時に自動で立ち上げる", BS_AUTOCHECKBOX, sc(16), sc(cy + 32), sc(460), sc(24), IDC_AUTOSTART);
+        let chk_autostart = make_control(hwnd, "BUTTON", "Windows の起動時に自動で立ち上げる", BS_AUTOCHECKBOX, sc(16), sc(cy + 32), sc(460), sc(24), IDC_AUTOSTART, ui_font);
         basic.push(chk_autostart);
-        let radio_user = make_control(hwnd, "BUTTON", "ユーザー権限で起動する", BS_AUTORADIOBUTTON | WS_GROUP, sc(36), sc(cy + 62), sc(440), sc(24), IDC_SCOPE_USER);
+        let radio_user = make_control(hwnd, "BUTTON", "ユーザー権限で起動する", BS_AUTORADIOBUTTON | WS_GROUP, sc(36), sc(cy + 62), sc(440), sc(24), IDC_SCOPE_USER, ui_font);
         basic.push(radio_user);
-        let radio_admin = make_control(hwnd, "BUTTON", "管理者権限で起動する", BS_AUTORADIOBUTTON, sc(36), sc(cy + 90), sc(440), sc(24), IDC_SCOPE_ADMIN);
+        let radio_admin = make_control(hwnd, "BUTTON", "管理者権限で起動する", BS_AUTORADIOBUTTON, sc(36), sc(cy + 90), sc(440), sc(24), IDC_SCOPE_ADMIN, ui_font);
         basic.push(radio_admin);
-        basic.push(make_control(hwnd, "STATIC", "管理者権限はタスクスケジューラへの登録です（登録・解除のときに UAC が出ます）", 0, sc(36), sc(cy + 118), sc(460), sc(18), 0));
-        let chk_startpad = make_control(hwnd, "BUTTON", "アプリ起動時にパッドを有効にする", BS_AUTOCHECKBOX, sc(16), sc(cy + 148), sc(460), sc(24), IDC_STARTPAD);
+        basic.push(make_control(hwnd, "STATIC", "管理者権限はタスクスケジューラへの登録です（登録・解除のときに UAC が出ます）", 0, sc(36), sc(cy + 118), sc(460), sc(18), 0, ui_font));
+        let chk_startpad = make_control(hwnd, "BUTTON", "アプリ起動時にパッドを有効にする", BS_AUTOCHECKBOX, sc(16), sc(cy + 148), sc(460), sc(24), IDC_STARTPAD, ui_font);
         basic.push(chk_startpad);
-        basic.push(make_control(hwnd, "BUTTON", "Windows のタスクバー設定を開く", 0, sc(16), sc(cy + 178), sc(300), sc(30), IDC_TASKBAR_SETTINGS));
-        basic.push(make_control(hwnd, "BUTTON", "アップデートを確認", 0, sc(332), sc(cy + 178), sc(168), sc(30), IDC_UPDATE_CHECK));
+        basic.push(make_control(hwnd, "BUTTON", "Windows のタスクバー設定を開く", 0, sc(16), sc(cy + 178), sc(300), sc(30), IDC_TASKBAR_SETTINGS, ui_font));
+        basic.push(make_control(hwnd, "BUTTON", "アップデートを確認", 0, sc(332), sc(cy + 178), sc(168), sc(30), IDC_UPDATE_CHECK, ui_font));
         // --- パッドタブ ---
-        let chk_kb_show = make_control(hwnd, "BUTTON", "仮想キーボード呼び出しパッドを表示する", BS_AUTOCHECKBOX, sc(16), sc(cy), sc(484), sc(24), IDC_KB_SHOW);
+        let chk_kb_show = make_control(hwnd, "BUTTON", "仮想キーボード呼び出しパッドを表示する", BS_AUTOCHECKBOX, sc(16), sc(cy), sc(484), sc(24), IDC_KB_SHOW, ui_font);
         pad.push(chk_kb_show);
-        pad.push(make_control(hwnd, "BUTTON", "表示位置を調整", 0, sc(36), sc(cy + 30), sc(180), sc(28), IDC_MOVE_KB));
-        let chk_hint_show = make_control(hwnd, "BUTTON", "有効時にヘルプを表示する", BS_AUTOCHECKBOX, sc(16), sc(cy + 70), sc(484), sc(24), IDC_HINT_SHOW);
+        pad.push(make_control(hwnd, "BUTTON", "表示位置を調整", 0, sc(36), sc(cy + 30), sc(180), sc(28), IDC_MOVE_KB, ui_font));
+        let chk_hint_show = make_control(hwnd, "BUTTON", "有効時にヘルプを表示する", BS_AUTOCHECKBOX, sc(16), sc(cy + 70), sc(484), sc(24), IDC_HINT_SHOW, ui_font);
         pad.push(chk_hint_show);
-        pad.push(make_control(hwnd, "BUTTON", "表示位置を調整", 0, sc(36), sc(cy + 100), sc(180), sc(28), IDC_MOVE_HINT));
-        pad.push(make_control(hwnd, "STATIC", "文言", 0, sc(16), sc(cy + 142), sc(44), sc(22), 0));
-        let edit_text = make_control(hwnd, "EDIT", "", 0x0080_0000 | 0x0000_0080, sc(64), sc(cy + 138), sc(436), sc(26), IDC_HINT_TEXT);
+        pad.push(make_control(hwnd, "BUTTON", "表示位置を調整", 0, sc(36), sc(cy + 100), sc(180), sc(28), IDC_MOVE_HINT, ui_font));
+        pad.push(make_control(hwnd, "STATIC", "文言", 0, sc(16), sc(cy + 142), sc(44), sc(22), 0, ui_font));
+        let edit_text = make_control(hwnd, "EDIT", "", 0x0080_0000 | 0x0000_0080, sc(64), sc(cy + 138), sc(436), sc(26), IDC_HINT_TEXT, ui_font);
         pad.push(edit_text);
-        pad.push(make_control(hwnd, "BUTTON", "文字の色", 0, sc(16), sc(cy + 172), sc(110), sc(28), IDC_COLOR_BTN));
-        let swatch = make_control(hwnd, "STATIC", "", 0, sc(134), sc(cy + 172), sc(36), sc(28), IDC_COLOR_SWATCH);
+        pad.push(make_control(hwnd, "BUTTON", "文字の色", 0, sc(16), sc(cy + 172), sc(110), sc(28), IDC_COLOR_BTN, ui_font));
+        let swatch = make_control(hwnd, "STATIC", "", 0, sc(134), sc(cy + 172), sc(36), sc(28), IDC_COLOR_SWATCH, ui_font);
         pad.push(swatch);
-        pad.push(make_control(hwnd, "BUTTON", "フォント", 0, sc(196), sc(cy + 172), sc(110), sc(28), IDC_FONT_BTN));
+        pad.push(make_control(hwnd, "BUTTON", "フォント", 0, sc(196), sc(cy + 172), sc(110), sc(28), IDC_FONT_BTN, ui_font));
         // MCP ボタンはパッドの要素 (キーボードボタン・ヘルプと同列) なので、
         // その設定は MCP タブではなくパッドタブの3番目のグループに置く
-        let chk_mcp_show = make_control(hwnd, "BUTTON", "MCP呼び出しパッドを表示する", BS_AUTOCHECKBOX, sc(16), sc(cy + 212), sc(484), sc(24), IDC_MCP_SHOW);
+        let chk_mcp_show = make_control(hwnd, "BUTTON", "MCP呼び出しパッドを表示する", BS_AUTOCHECKBOX, sc(16), sc(cy + 212), sc(484), sc(24), IDC_MCP_SHOW, ui_font);
         pad.push(chk_mcp_show);
-        pad.push(make_control(hwnd, "BUTTON", "表示位置を調整", 0, sc(36), sc(cy + 242), sc(180), sc(28), IDC_MOVE_MCP));
+        pad.push(make_control(hwnd, "BUTTON", "表示位置を調整", 0, sc(36), sc(cy + 242), sc(180), sc(28), IDC_MOVE_MCP, ui_font));
         // --- MCPタブ ---
         // ブリッジ連携の設定だけをこのタブに集約する
-        mcp.push(make_control(hwnd, "STATIC", "MCP 連携", 0, sc(16), sc(cy), sc(460), sc(18), 0));
-        mcp.push(make_control(hwnd, "STATIC", "", 0, sc(16), sc(cy + 26), sc(300), sc(26), IDC_MCP_STATUS));
-        mcp.push(make_control(hwnd, "BUTTON", "インストール / 更新", 0, sc(332), sc(cy + 22), sc(168), sc(30), IDC_MCP_INSTALL));
-        mcp.push(make_control(hwnd, "STATIC", "ブリッジを起動し直します", 0, sc(16), sc(cy + 64), sc(300), sc(26), 0));
-        mcp.push(make_control(hwnd, "BUTTON", "MCP を再起動", 0, sc(332), sc(cy + 60), sc(168), sc(30), IDC_MCP_RESTART));
-        let chk_mcp_autostart = make_control(hwnd, "BUTTON", "起動時に MCP を起動する", BS_AUTOCHECKBOX, sc(16), sc(cy + 100), sc(460), sc(24), IDC_MCP_AUTOSTART);
+        mcp.push(make_control(hwnd, "STATIC", "MCP 連携", 0, sc(16), sc(cy), sc(460), sc(18), 0, ui_font));
+        mcp.push(make_control(hwnd, "STATIC", "", 0, sc(16), sc(cy + 26), sc(300), sc(26), IDC_MCP_STATUS, ui_font));
+        mcp.push(make_control(hwnd, "BUTTON", "インストール / 更新", 0, sc(332), sc(cy + 22), sc(168), sc(30), IDC_MCP_INSTALL, ui_font));
+        mcp.push(make_control(hwnd, "STATIC", "ブリッジを起動し直します", 0, sc(16), sc(cy + 64), sc(300), sc(26), 0, ui_font));
+        mcp.push(make_control(hwnd, "BUTTON", "MCP を再起動", 0, sc(332), sc(cy + 60), sc(168), sc(30), IDC_MCP_RESTART, ui_font));
+        let chk_mcp_autostart = make_control(hwnd, "BUTTON", "起動時に MCP を起動する", BS_AUTOCHECKBOX, sc(16), sc(cy + 100), sc(460), sc(24), IDC_MCP_AUTOSTART, ui_font);
         mcp.push(chk_mcp_autostart);
         // --- タブ外 (下部固定) ---
-        let btn_save = make_control(hwnd, "BUTTON", "保存", 0, sc(332), sc(342), sc(80), sc(32), IDC_SAVE);
-        let btn_close = make_control(hwnd, "BUTTON", "閉じる", 0, sc(420), sc(342), sc(80), sc(32), IDC_CLOSE_BTN);
+        let btn_save = make_control(hwnd, "BUTTON", "保存", 0, sc(332), sc(342), sc(80), sc(32), IDC_SAVE, ui_font);
+        let btn_close = make_control(hwnd, "BUTTON", "閉じる", 0, sc(420), sc(342), sc(80), sc(32), IDC_CLOSE_BTN, ui_font);
         let st = state();
         set_check(chk_shortcut, shortcut_path().exists());
         set_check(chk_autostart, st.autostart != Autostart::Off);
@@ -2906,7 +2945,9 @@ fn open_settings(main: Hwnd) {
             dark: dark0,
             bg_color: bg0,
             text_color: text0,
-            bg_brush: CreateSolidBrush(bg0),
+            // 背景ブラシは直後の settings_apply_theme が作るので 0 で始める
+            // (ここで作ると即破棄・再作成になるため)
+            bg_brush: 0,
             chk_shortcut,
             chk_kb_show,
             chk_hint_show,
@@ -2924,7 +2965,7 @@ fn open_settings(main: Hwnd) {
             radio_admin,
             chk_startpad,
             chk_mcp_autostart,
-            font: UI_FONT,
+            font: ui_font,
         });
         settings_apply_theme(hwnd);
         settings_show_tab(0);
@@ -3065,6 +3106,12 @@ unsafe extern "system" fn settings_wndproc(hwnd: Hwnd, msg: u32, w: usize, l: is
         }
         WM_COMMAND => {
             let id = w & 0xFFFF;
+            let code = (w >> 16) & 0xFFFF;
+            // この窓のコマンドはボタン/チェックの押下通知 (BN_CLICKED = 0)
+            // だけが対象。通知コード違いの同 ID 通知では分岐しない
+            if code != 0 {
+                return 0;
+            }
             if id == IDC_CLOSE_BTN {
                 unsafe { DestroyWindow(hwnd) };
                 return 0;
@@ -3139,6 +3186,12 @@ unsafe extern "system" fn settings_wndproc(hwnd: Hwnd, msg: u32, w: usize, l: is
                 return 0;
             }
             if id == IDC_MOVE_KB || id == IDC_MOVE_HINT || id == IDC_MOVE_MCP {
+                // MCP中はパッドを出せないので位置調整は開始しない
+                // (edit_target だけが立って、MCP 終了後に意図せず移動
+                // モードへ入る事故を防ぐ)
+                if state().mcp_active {
+                    return 0;
+                }
                 // 編集中の項目を反映してから、対象の移動モードへ。
                 // 非表示の要素は移動と同時に表示をオンにする
                 settings_save(hwnd);
@@ -3222,7 +3275,6 @@ unsafe extern "system" fn settings_wndproc(hwnd: Hwnd, msg: u32, w: usize, l: is
                         DeleteObject(ui.bg_brush);
                     }
                 }
-                UI_FONT = 0;
             }
             0
         }
@@ -3378,8 +3430,8 @@ fn open_calibration(main: Hwnd) {
         CALIB_HWND = hwnd;
         // 結果画面用の保存ボタン (本物のボタン部品。最初は隠しておき、
         // 結果のステップで出す)
-        UI_FONT = CreateFontW(-sc(13), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 0, 0, wide("Yu Gothic UI").as_ptr());
-        let btn = make_control(hwnd, "BUTTON", "保存して閉じる", 0, 0, 0, sc(260), sc(44), IDC_CALIB_SAVE);
+        let calib_font = CreateFontW(-sc(13), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 0, 0, wide("Yu Gothic UI").as_ptr());
+        let btn = make_control(hwnd, "BUTTON", "保存して閉じる", 0, 0, 0, sc(260), sc(44), IDC_CALIB_SAVE, calib_font);
         let mut crc = Rect::default();
         GetClientRect(hwnd, &mut crc);
         SetWindowPos(
@@ -3393,7 +3445,7 @@ fn open_calibration(main: Hwnd) {
         );
         ShowWindow(btn, 0); // SW_HIDE
         if let Some(c) = CALIB.as_mut() {
-            c.font = UI_FONT;
+            c.font = calib_font;
             c.save_btn = btn;
         }
         ShowWindow(hwnd, SW_SHOW);
@@ -3446,9 +3498,9 @@ fn calib_pointer(hwnd: Hwnd, msg: u32, w: usize) {
             if c.step == 0 {
                 c.step = 1;
                 c.ignore_up = true;
-            } else if c.step == 4 && c.drag_phase == 0 && c.drag_first_up != 0 && now - c.drag_first_up <= 800 {
+            } else if c.step == 4 && c.drag_phase == 0 && c.drag_first_up != 0 && now.saturating_sub(c.drag_first_up) <= 800 {
                 // ドラッグ計測の2回目タッチ開始
-                c.drag_intervals.push(now - c.drag_first_up);
+                c.drag_intervals.push(now.saturating_sub(c.drag_first_up));
                 c.drag_phase = 1;
                 c.tracking = true;
                 c.down_at = now;
@@ -3459,8 +3511,8 @@ fn calib_pointer(hwnd: Hwnd, msg: u32, w: usize) {
                 c.accum = 0.0;
                 c.drift_marked = false;
             } else {
-                if c.step == 2 && c.expect_second && now - c.first_up <= 700 {
-                    c.intervals.push(now - c.first_up);
+                if c.step == 2 && c.expect_second && now.saturating_sub(c.first_up) <= 700 {
+                    c.intervals.push(now.saturating_sub(c.first_up));
                     c.count += 1;
                     c.expect_second = false;
                     c.skip_first = true;
@@ -3508,7 +3560,7 @@ fn calib_pointer(hwnd: Hwnd, msg: u32, w: usize) {
                 return;
             }
             c.tracking = false;
-            let dur = now - c.down_at;
+            let dur = now.saturating_sub(c.down_at);
             let is_tap = dur <= 800 && c.max_move <= 80.0;
             match c.step {
                 1 => {
@@ -3698,9 +3750,6 @@ unsafe extern "system" fn calib_wndproc(hwnd: Hwnd, msg: u32, w: usize, l: isize
                     if c.font != 0 {
                         DeleteObject(c.font);
                     }
-                }
-                if UI_FONT != 0 {
-                    UI_FONT = 0;
                 }
                 CALIB_HWND = 0;
             }
