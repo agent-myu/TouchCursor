@@ -2873,7 +2873,7 @@ fn open_settings(main: Hwnd) {
         mcp.push(make_control(hwnd, "BUTTON", "インストール / 更新", 0, sc(332), sc(cy + 22), sc(168), sc(30), IDC_MCP_INSTALL));
         mcp.push(make_control(hwnd, "STATIC", "ブリッジを起動し直します", 0, sc(16), sc(cy + 64), sc(300), sc(26), 0));
         mcp.push(make_control(hwnd, "BUTTON", "MCP を再起動", 0, sc(332), sc(cy + 60), sc(168), sc(30), IDC_MCP_RESTART));
-        let chk_mcp_autostart = make_control(hwnd, "BUTTON", "TC の起動時に MCP を起動する", BS_AUTOCHECKBOX, sc(16), sc(cy + 100), sc(460), sc(24), IDC_MCP_AUTOSTART);
+        let chk_mcp_autostart = make_control(hwnd, "BUTTON", "起動時に MCP を起動する", BS_AUTOCHECKBOX, sc(16), sc(cy + 100), sc(460), sc(24), IDC_MCP_AUTOSTART);
         mcp.push(chk_mcp_autostart);
         // --- タブ外 (下部固定) ---
         let btn_save = make_control(hwnd, "BUTTON", "保存", 0, sc(332), sc(342), sc(80), sc(32), IDC_SAVE);
