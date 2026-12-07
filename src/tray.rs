@@ -169,7 +169,7 @@ pub(crate) fn refresh_tray_icon(hwnd: Hwnd) {
 pub(crate) fn tray_data(hwnd: Hwnd) -> NotifyIconDataW {
     let mut tip = [0u16; 128];
     let label = if state().mcp_active {
-        "TouchCursor（MCP中）"
+        "TouchCursor (MCP Companion)"
     } else if is_elevated() {
         "TouchCursor（管理者）"
     } else {
