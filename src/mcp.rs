@@ -278,6 +278,7 @@ pub(crate) fn install_mcp(settings_hwnd: Hwnd) {
 /// 最新版の確認 (ワーカー側。UI と状態には触らない)。
 /// 取得方法は自前アップデートと同じ (curl、GitHub API は使わない)
 fn check_latest(installed: &str) -> InstallMsg {
+    let url = crate::updater::latest_url("TouchCursorMCP");
     let out = std::process::Command::new("curl.exe")
         .args([
             "-fsSL",
@@ -289,7 +290,7 @@ fn check_latest(installed: &str) -> InstallMsg {
             "NUL",
             "-w",
             "%{url_effective}",
-            "https://github.com/agent-myu/TouchCursorMCP/releases/latest",
+            url.as_str(),
         ])
         .creation_flags(CREATE_NO_WINDOW)
         .output();
