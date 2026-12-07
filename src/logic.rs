@@ -293,18 +293,39 @@ pub fn deadzone_from_jitter(tap_max_px: f32, drag_max_px: f32) -> f32 {
 
 // ---------- バージョン ----------
 
-/// "v0.10.0" のような文字列を (major, minor, patch) にする。
-/// 解釈できない部分は 0。3番目は数字以外の文字の前までを読む
-pub fn parse_version(s: &str) -> (u32, u32, u32) {
-    let mut it = s.trim_start_matches('v').split('.');
+/// "v0.10.0" のような文字列を (major, minor, patch, pre) に
+/// する。解釈できない部分は 0。pre はプレリリース接尾辞
+/// ("-rc.3" 等) の末尾の数字で、接尾辞なし (正式版) は
+/// どのプレリリースよりも大きくなる値にする。これがないと
+/// 0.12.0-rc.1 と 0.12.0-rc.2 が同じ版に見えて、RC 同士の
+/// 更新を検出できない (2026-12-07 の実害)
+pub fn parse_version(s: &str) -> (u32, u32, u32, u32) {
+    let s = s.trim_start_matches('v');
+    let (core, suffix) = match s.split_once('-') {
+        Some((c, suf)) => (c, Some(suf)),
+        None => (s, None),
+    };
+    let mut it = core.split('.');
     let a = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
     let b = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
-    let c = it
-        .next()
-        .and_then(|v| v.split(|ch: char| !ch.is_ascii_digit()).next())
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
-    (a, b, c)
+    let c = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let pre = match suffix {
+        None => u32::MAX,
+        Some(suf) => {
+            // 接尾辞の末尾の数字列 ("rc.3" → 3、"rc1" → 1)。
+            // 数字が無ければ 0
+            let digits: String = suf
+                .chars()
+                .rev()
+                .take_while(|ch| ch.is_ascii_digit())
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            digits.parse().unwrap_or(0)
+        }
+    };
+    (a, b, c, pre)
 }
 
 // ---------- ジェスチャ分類 ----------
@@ -454,11 +475,18 @@ mod tests {
 
     #[test]
     fn version_parsing() {
-        assert_eq!(parse_version("v0.10.0"), (0, 10, 0));
-        assert_eq!(parse_version("0.9.1"), (0, 9, 1));
+        assert_eq!(parse_version("v0.10.0"), (0, 10, 0, u32::MAX));
+        assert_eq!(parse_version("0.9.1"), (0, 9, 1, u32::MAX));
         assert!(parse_version("v0.10.0") > parse_version("v0.9.9"));
-        assert_eq!(parse_version(""), (0, 0, 0));
-        assert_eq!(parse_version("v1.2.3-beta"), (1, 2, 3));
+        assert_eq!(parse_version(""), (0, 0, 0, u32::MAX));
+        assert_eq!(parse_version("v1.2.3-beta"), (1, 2, 3, 0));
+        // RC 同士は rc の番号で順序が付く
+        assert!(parse_version("v0.12.0-rc.2") > parse_version("v0.12.0-rc.1"));
+        assert!(parse_version("v0.12.0-rc.10") > parse_version("v0.12.0-rc.9"));
+        // 正式版は同じ番号の RC より大きい。前の版の正式版より
+        // 次の版の RC が大きい
+        assert!(parse_version("v0.12.0") > parse_version("v0.12.0-rc.3"));
+        assert!(parse_version("v0.12.0-rc.1") > parse_version("v0.11.7"));
     }
 
     #[test]

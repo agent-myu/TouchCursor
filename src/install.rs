@@ -210,7 +210,7 @@ pub(crate) fn bootstrap() -> bool {
     // 配置済みバージョンは ini の version= で管理する (専用ファイルは廃止)
     let installed_ver = std::fs::read_to_string(dir.join("TouchCursor.ini"))
         .map(|t| touch_cursor::logic::parse_version(&touch_cursor::logic::parse_settings(&t).version))
-        .unwrap_or((0, 0, 0));
+        .unwrap_or((0, 0, 0, 0));
     if !target.exists() || my_ver > installed_ver {
         // 配置先が実行中でも入れ替えられるようリネーム方式で差し替える
         let old = dir.join("TouchCursor.old");

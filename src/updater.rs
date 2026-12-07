@@ -25,7 +25,7 @@ use crate::tray::{refresh_tray_icon, tray_modify_icon};
 use crate::ui::{msgbox};
 // ---------- アップデート確認 (手動) ----------
 
-pub(crate) fn parse_version(s: &str) -> (u32, u32, u32) {
+pub(crate) fn parse_version(s: &str) -> (u32, u32, u32, u32) {
     touch_cursor::logic::parse_version(s)
 }
 
