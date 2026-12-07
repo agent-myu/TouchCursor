@@ -340,26 +340,44 @@ fn elevate_autostart(on: bool) -> bool {
     }
 }
 
-/// 自動起動の登録状態を old から new へ移す。失敗したら false
+/// 自動起動の登録状態を old から new へ移す。失敗したら false。
+/// 先に新しい登録を作ってから古い登録を消す： 途中で失敗したら
+/// (UAC キャンセル等) 古い登録がそのまま残り、設定と実態が
+/// 食い違わない。古い登録を消す段で失敗したら、新しい登録だけ
+/// 戻して旧状態へ復旧する
 pub(crate) fn apply_autostart(old: touch_cursor::logic::Autostart, new: touch_cursor::logic::Autostart) -> bool {
     use touch_cursor::logic::Autostart;
     if old == new {
         return true; // 登録先は配置先で固定なので、書き直しは不要
     }
-    match old {
-        Autostart::User => {
-            set_user_run(false);
-        }
-        Autostart::Admin => {
-            if !elevate_autostart(false) {
-                return false;
-            }
-        }
-        Autostart::Off => {}
-    }
-    match new {
+    let added = match new {
         Autostart::User => set_user_run(true),
         Autostart::Admin => elevate_autostart(true),
         Autostart::Off => true,
+    };
+    if !added {
+        return false; // 古い登録はまだ生きている
     }
+    let removed = match old {
+        Autostart::User => {
+            set_user_run(false);
+            true
+        }
+        Autostart::Admin => elevate_autostart(false),
+        Autostart::Off => true,
+    };
+    if !removed {
+        // 新旧の二重登録を避けるため、新しい登録だけ戻す
+        match new {
+            Autostart::User => {
+                set_user_run(false);
+            }
+            Autostart::Admin => {
+                let _ = elevate_autostart(false);
+            }
+            Autostart::Off => {}
+        }
+        return false;
+    }
+    true
 }

@@ -535,6 +535,7 @@ extern "system" {
 // ---------- 設定ウィンドウ用の追加 FFI (タブ / テーマ / DWM) ----------
 pub(crate) const WM_ERASEBKGND: u32 = 0x0014;
 pub(crate) const WM_SETTINGCHANGE: u32 = 0x001A;
+pub(crate) const WM_DISPLAYCHANGE: u32 = 0x007E;
 pub(crate) const WM_NOTIFY: u32 = 0x004E;
 pub(crate) const WM_CTLCOLOREDIT: u32 = 0x0133;
 pub(crate) const WM_CTLCOLORBTN: u32 = 0x0135;
@@ -630,6 +631,7 @@ pub(crate) const INFINITE: u32 = 0xFFFF_FFFF;
 pub(crate) const WM_MCP_CHILD_EXITED: u32 = 0x8050;
 pub(crate) const WM_MCP_INSTALL_CHECKED: u32 = 0x8051;
 pub(crate) const WM_MCP_INSTALL_DONE: u32 = 0x8052;
+pub(crate) const WM_MCP_SYNC_DISPLAY: u32 = 0x8055;
 pub(crate) const WM_UPDATE_CHECKED: u32 = 0x8053;
 pub(crate) const WM_UPDATE_DOWNLOADED: u32 = 0x8054;
 pub(crate) const WM_CTLCOLORSTATIC: u32 = 0x0138;

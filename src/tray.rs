@@ -135,10 +135,15 @@ pub(crate) fn add_shield_badge(icon: isize) -> isize {
 }
 
 /// 現在のモードに合ったトレイアイコンのハンドル。
+/// アップデート確認・ダウンロードの実行中は、パッド切替や
+/// MCP の開始／終了で差し替えられても青アイコンのままにする
 fn tray_icon_handle() -> isize {
     unsafe {
         if STATE.is_some() {
             let st = state();
+            if crate::updater::update_busy() {
+                return st.icon_upd;
+            }
             match st.mode {
                 Mode::Pad => st.icon_on,
                 Mode::Hidden => st.icon_off,

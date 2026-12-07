@@ -1,4 +1,5 @@
-//! 設定ウィンドウ (main.rs から機械的に分割。振る舞い変更なし)
+//! 設定ウィンドウ： 基本／パッド／MCP の3タブと、設定の読み書き・
+//! テーマ追随を受け持つ
 
 use std::ffi::c_void;
 use crate::ffi::{
@@ -77,8 +78,7 @@ use crate::ffi::{
     WM_CLOSE,
     WM_COMMAND,
     WM_MCP_CHILD_EXITED,
-    WM_MCP_INSTALL_CHECKED,
-    WM_MCP_INSTALL_DONE,
+    WM_MCP_SYNC_DISPLAY,
     WM_CTLCOLORBTN,
     WM_CTLCOLOREDIT,
     WM_CTLCOLORSTATIC,
@@ -94,7 +94,7 @@ use crate::ffi::{
 use crate::state::{Mode, save_settings, state};
 use crate::install::{apply_autostart, create_desktop_shortcut, shortcut_path};
 use crate::pad::{render_overlay, set_mode, swap_rb};
-use crate::mcp::{install_abandon, install_mcp, on_install_checked, on_install_done, refresh_mcp_status, restart_mcp};
+use crate::mcp::{install_mcp, refresh_mcp_status, restart_mcp, sync_install_display};
 use crate::updater::{check_update, sync_update_button};
 use crate::ui::{
     get_check,
@@ -340,6 +340,9 @@ pub(crate) fn open_settings(main: Hwnd) {
         SetWindowTextW(edit_text, wide(&st.hint_text).as_ptr());
         refresh_mcp_status(hwnd);
         sync_update_button(hwnd);
+        // 導入の実行中に開き直した場合は、進捗表示とボタンの
+        // 無効化を実態に合わせる
+        sync_install_display();
         let color_brush = CreateSolidBrush(swap_rb(st.hint_color));
         let dark0 = system_dark_mode();
         let (bg0, text0) = theme_colors(dark0);
@@ -382,7 +385,9 @@ pub(crate) fn open_settings(main: Hwnd) {
     }
 }
 
-fn settings_save(hwnd: Hwnd) {
+/// 設定を実態へ適用する。自動起動の登録に失敗したら false
+/// (呼び出し側は、位置調整など保存を前提にする操作を中止する)
+fn settings_save(hwnd: Hwnd) -> bool {
     use touch_cursor::logic::Autostart;
     let ui = unsafe { SETTINGS_UI.as_ref() }.unwrap();
     let target = if !get_check(ui.chk_autostart) {
@@ -423,7 +428,7 @@ fn settings_save(hwnd: Hwnd) {
         unsafe {
             MessageBoxW(hwnd, text.as_ptr(), cap.as_ptr(), 0x0000_0010); // MB_ICONERROR
         }
-        return;
+        return false;
     }
     // ショートカットはチェックありで無ければ作るだけ (消すことはしない)
     if want_shortcut && !shortcut_path().exists() {
@@ -449,6 +454,7 @@ fn settings_save(hwnd: Hwnd) {
         render_overlay(unsafe { SETTINGS_MAIN });
     }
     // 「保存」は適用だけ (閉じるのは「閉じる」ボタンと ×)
+    true
 }
 
 pub(crate) unsafe extern "system" fn settings_wndproc(hwnd: Hwnd, msg: u32, w: usize, l: isize) -> Lresult {
@@ -525,62 +531,77 @@ pub(crate) unsafe extern "system" fn settings_wndproc(hwnd: Hwnd, msg: u32, w: u
                 return 0;
             }
             if id == IDC_COLOR_BTN {
-                if let Some(ui) = unsafe { SETTINGS_UI.as_mut() } {
-                    let mut cc = ChooseColorW {
-                        size: std::mem::size_of::<ChooseColorW>() as u32,
-                        owner: hwnd,
-                        instance: 0,
-                        rgb_result: swap_rb(ui.color_rgb),
-                        custom_colors: unsafe { CUSTOM_COLORS.as_mut_ptr() },
-                        flags: 0x0000_0001 | 0x0000_0002, // CC_RGBINIT | CC_FULLOPEN
-                        custom_data: 0,
-                        hook: 0,
-                        template_name: std::ptr::null(),
-                    };
-                    if unsafe { ChooseColorW(&mut cc) } != 0 {
+                // モーダルダイアログを開く間は SETTINGS_UI の借用を
+                // 手放す (ダイアログのメッセージループで wndproc が
+                // 再入し、同時借用になり得るため)。必要な値は先に
+                // ローカルへコピーし、結果は借り直して書き戻す
+                let cur_rgb = match unsafe { SETTINGS_UI.as_ref() } {
+                    Some(ui) => ui.color_rgb,
+                    None => return 0,
+                };
+                let mut cc = ChooseColorW {
+                    size: std::mem::size_of::<ChooseColorW>() as u32,
+                    owner: hwnd,
+                    instance: 0,
+                    rgb_result: swap_rb(cur_rgb),
+                    custom_colors: unsafe { CUSTOM_COLORS.as_mut_ptr() },
+                    flags: 0x0000_0001 | 0x0000_0002, // CC_RGBINIT | CC_FULLOPEN
+                    custom_data: 0,
+                    hook: 0,
+                    template_name: std::ptr::null(),
+                };
+                if unsafe { ChooseColorW(&mut cc) } != 0 {
+                    if let Some(ui) = unsafe { SETTINGS_UI.as_mut() } {
                         ui.color_rgb = swap_rb(cc.rgb_result);
                         unsafe {
                             if ui.color_brush != 0 {
                                 DeleteObject(ui.color_brush);
                             }
                             ui.color_brush = CreateSolidBrush(cc.rgb_result);
-                            InvalidateRect(ui.swatch, std::ptr::null(), 1);
+                            let swatch = ui.swatch;
+                            InvalidateRect(swatch, std::ptr::null(), 1);
                         }
                     }
                 }
                 return 0;
             }
             if id == IDC_FONT_BTN {
-                if let Some(ui) = unsafe { SETTINGS_UI.as_mut() } {
-                    let mut lf = LogFontW::default();
-                    let dpi = unsafe { GetDpiForSystem() } as i32;
-                    lf.height = -((ui.font_pt as i32 * dpi + 36) / 72);
-                    lf.weight = if ui.font_bold { 700 } else { 400 };
-                    lf.italic = if ui.font_italic { 1 } else { 0 };
-                    for (i, u) in ui.font_face.encode_utf16().take(31).enumerate() {
-                        lf.face_name[i] = u;
-                    }
-                    let mut cf = ChooseFontW {
-                        size: std::mem::size_of::<ChooseFontW>() as u32,
-                        owner: hwnd,
-                        hdc: 0,
-                        logfont: &mut lf,
-                        point_size: 0,
-                        flags: 0x0000_0001 | 0x0000_0040, // CF_SCREENFONTS | CF_INITTOLOGFONTSTRUCT
-                        rgb_colors: 0,
-                        custom_data: 0,
-                        hook: 0,
-                        template_name: std::ptr::null(),
-                        instance: 0,
-                        style: std::ptr::null_mut(),
-                        font_type: 0,
-                        _pad: 0,
-                        size_min: 0,
-                        size_max: 0,
+                // 色と同じく、ダイアログの間は借用を手放す
+                let (font_pt, font_bold, font_italic, font_face) =
+                    match unsafe { SETTINGS_UI.as_ref() } {
+                        Some(ui) => (ui.font_pt, ui.font_bold, ui.font_italic, ui.font_face.clone()),
+                        None => return 0,
                     };
-                    if unsafe { ChooseFontW(&mut cf) } != 0 {
-                        let end = lf.face_name.iter().position(|&c| c == 0).unwrap_or(32);
-                        let face = String::from_utf16_lossy(&lf.face_name[..end]);
+                let mut lf = LogFontW::default();
+                let dpi = unsafe { GetDpiForSystem() } as i32;
+                lf.height = -((font_pt as i32 * dpi + 36) / 72);
+                lf.weight = if font_bold { 700 } else { 400 };
+                lf.italic = if font_italic { 1 } else { 0 };
+                for (i, u) in font_face.encode_utf16().take(31).enumerate() {
+                    lf.face_name[i] = u;
+                }
+                let mut cf = ChooseFontW {
+                    size: std::mem::size_of::<ChooseFontW>() as u32,
+                    owner: hwnd,
+                    hdc: 0,
+                    logfont: &mut lf,
+                    point_size: 0,
+                    flags: 0x0000_0001 | 0x0000_0040, // CF_SCREENFONTS | CF_INITTOLOGFONTSTRUCT
+                    rgb_colors: 0,
+                    custom_data: 0,
+                    hook: 0,
+                    template_name: std::ptr::null(),
+                    instance: 0,
+                    style: std::ptr::null_mut(),
+                    font_type: 0,
+                    _pad: 0,
+                    size_min: 0,
+                    size_max: 0,
+                };
+                if unsafe { ChooseFontW(&mut cf) } != 0 {
+                    let end = lf.face_name.iter().position(|&c| c == 0).unwrap_or(32);
+                    let face = String::from_utf16_lossy(&lf.face_name[..end]);
+                    if let Some(ui) = unsafe { SETTINGS_UI.as_mut() } {
                         if !face.is_empty() {
                             ui.font_face = face;
                         }
@@ -601,8 +622,12 @@ pub(crate) unsafe extern "system" fn settings_wndproc(hwnd: Hwnd, msg: u32, w: u
                     return 0;
                 }
                 // 編集中の項目を反映してから、対象の移動モードへ。
-                // 非表示の要素は移動と同時に表示をオンにする
-                settings_save(hwnd);
+                // 非表示の要素は移動と同時に表示をオンにする。
+                // 保存に失敗したら (自動起動の登録失敗など) 移動
+                // モードへは入らず、設定画面に留まる
+                if !settings_save(hwnd) {
+                    return 0;
+                }
                 let main = unsafe { SETTINGS_MAIN };
                 if id == IDC_MOVE_KB {
                     state().kb_show = true;
@@ -625,8 +650,13 @@ pub(crate) unsafe extern "system" fn settings_wndproc(hwnd: Hwnd, msg: u32, w: u
                 return 0;
             }
             if id == IDC_MCP_INSTALL {
-                // バックグラウンドで進み、結果は WM_MCP_INSTALL_* で受ける
-                install_mcp(hwnd);
+                // バックグラウンドで進み、結果は本体窓が
+                // WM_MCP_INSTALL_* で受ける (設定画面は表示の
+                // 追いつきだけを WM_MCP_SYNC_DISPLAY で受ける)
+                let main = unsafe { SETTINGS_MAIN };
+                if main != 0 {
+                    install_mcp(main);
+                }
             }
             if id == IDC_MCP_RESTART {
                 let main = unsafe { SETTINGS_MAIN };
@@ -669,12 +699,10 @@ pub(crate) unsafe extern "system" fn settings_wndproc(hwnd: Hwnd, msg: u32, w: u
             refresh_mcp_status(hwnd);
             0
         }
-        WM_MCP_INSTALL_CHECKED => {
-            on_install_checked(hwnd);
-            0
-        }
-        WM_MCP_INSTALL_DONE => {
-            on_install_done(hwnd);
+        WM_MCP_SYNC_DISPLAY => {
+            // 本体窓側で導入の進捗や MCP の状態が変わったので、
+            // 表示を実態へ合わせる (実処理は本体窓側が持つ)
+            sync_install_display();
             0
         }
         WM_CLOSE => {
@@ -684,7 +712,8 @@ pub(crate) unsafe extern "system" fn settings_wndproc(hwnd: Hwnd, msg: u32, w: u
             0
         }
         WM_DESTROY => {
-            install_abandon();
+            // 導入の実行中に閉じても、処理は本体窓側で続く
+            // (版の記録と完了通知は本体窓が受ける)
             unsafe {
                 SETTINGS_HWND = 0;
                 if let Some(ui) = SETTINGS_UI.take() {

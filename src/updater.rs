@@ -1,4 +1,5 @@
-//! アップデート確認 (main.rs から機械的に分割。振る舞い変更なし)
+//! アップデート確認： TouchCursor 自身の更新チェック・
+//! ダウンロード・exe の差し替えと再起動を受け持つ
 
 use std::os::windows::process::CommandExt;
 use std::sync::Mutex;
@@ -63,6 +64,12 @@ fn store_update_result(msg: UpdateMsg) {
 
 fn take_update_result() -> Option<UpdateMsg> {
     UPDATE_RESULT.lock().ok().and_then(|mut slot| slot.take())
+}
+
+/// アップデート確認・ダウンロードの実行中かどうか
+/// (トレイアイコンの表示判定用： 実行中は青アイコンを保つ)
+pub(crate) fn update_busy() -> bool {
+    UPDATE_BUSY.load(Ordering::SeqCst)
 }
 
 /// アップデート確認の入口 (UI スレッド)。確認ワーカーを立てて

@@ -26,6 +26,7 @@ use crate::ffi::{
     EndPaint,
     GetMessageW,
     GetModuleHandleW,
+    GetSystemMetrics,
     HOTKEY_QUIT,
     HOTKEY_TOGGLE,
     Hwnd,
@@ -47,16 +48,22 @@ use crate::ffi::{
     RegisterHotKey,
     SetProcessDpiAwarenessContext,
     SetTimer,
+    SetWindowPos,
     Shell_NotifyIconW,
     TranslateMessage,
     UnregisterHotKey,
     VK_P,
     VK_Q,
+    HWND_TOPMOST,
+    SWP_NOACTIVATE,
     WM_CONTEXTMENU,
     WM_DESTROY,
+    WM_DISPLAYCHANGE,
     WM_HOTKEY,
     WM_LBUTTONUP,
     WM_MCP_CHILD_EXITED,
+    WM_MCP_INSTALL_CHECKED,
+    WM_MCP_INSTALL_DONE,
     WM_PAINT,
     WM_UPDATE_CHECKED,
     WM_UPDATE_DOWNLOADED,
@@ -81,6 +88,7 @@ use crate::pad::{
     on_pointer,
     on_post_up_timer,
     on_timer,
+    render_overlay,
     set_mode,
 };
 use crate::tray::{
@@ -93,7 +101,7 @@ use crate::tray::{
     tray_data,
     tray_menu,
 };
-use crate::mcp::{launch_mcp, on_mcp_child_exited, watch_mcp};
+use crate::mcp::{launch_mcp, on_install_checked, on_install_done, on_mcp_child_exited, watch_mcp};
 use crate::updater::{on_update_checked, on_update_downloaded};
 use crate::ui::{wide};
 use crate::calib::{open_calibration};
@@ -160,6 +168,28 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w: usize, l: isize) -> 
         }
         WM_UPDATE_DOWNLOADED => {
             on_update_downloaded(hwnd);
+            0
+        }
+        WM_MCP_INSTALL_CHECKED => {
+            // MCP 導入の確認ワーカーからの結果受け取り
+            on_install_checked(hwnd);
+            0
+        }
+        WM_MCP_INSTALL_DONE => {
+            // MCP 導入ワーカーからの結果受け取り (版の記録はここ)
+            on_install_done(hwnd);
+            0
+        }
+        WM_DISPLAYCHANGE => {
+            // 画面回転・解像度変更への追従： パッド表示中なら新しい
+            // 画面サイズでオーバーレイ窓を張り直して描き直す
+            // (ボタンや説明文の矩形は描画時に作業領域から
+            // 計算し直される。穴はタイマ 7 がカーソルへ追従させる)
+            if state().mode == Mode::Pad {
+                let (sw, sh) = (GetSystemMetrics(0), GetSystemMetrics(1));
+                SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, sw, sh, SWP_NOACTIVATE);
+                render_overlay(hwnd);
+            }
             0
         }
         WM_TIMER => {

@@ -327,36 +327,48 @@ pub(crate) fn kb_rect() -> Rect {
 
 // ---------- モード切替 ----------
 pub(crate) fn set_mode(hwnd: Hwnd, mode: Mode) {
-    let st = state();
-    // MCP中はパッドを出さない (操作権はブリッジ側)
-    if mode == Mode::Pad && st.mcp_active {
-        return;
+    // 状態の借用は短く区切る (render_overlay など内部で state() を
+    // 取り直す関数と借用を重ねない)
+    {
+        let st = state();
+        // MCP中はパッドを出さない (操作権はブリッジ側)
+        if mode == Mode::Pad && st.mcp_active {
+            return;
+        }
+        st.mode = mode;
+        st.contacts.clear();
+        st.session_max_contacts = 0;
+        if mode == Mode::Hidden {
+            // 移動モードの対象も畳む (残すと次回表示時に移動モードの
+            // ままになってしまう)
+            st.edit_target = 0;
+        }
     }
-    st.mode = mode;
-    st.contacts.clear();
-    st.session_max_contacts = 0;
     unsafe {
         match mode {
             Mode::Pad => {
                 let (sw, sh) = (GetSystemMetrics(0), GetSystemMetrics(1));
                 let mut pt = Point::default();
                 GetCursorPos(&mut pt);
-                st.cursor_x = pt.x as f32;
-                st.cursor_y = pt.y as f32;
+                {
+                    let st = state();
+                    st.cursor_x = pt.x as f32;
+                    st.cursor_y = pt.y as f32;
+                }
                 SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, sw, sh, SWP_NOACTIVATE);
                 render_overlay(hwnd);
                 ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                st.hole_cx = -10000;
-                st.hole_cy = -10000;
-                apply_hole(st, hwnd, true);
+                {
+                    let st = state();
+                    st.hole_cx = -10000;
+                    st.hole_cy = -10000;
+                }
+                apply_hole(state(), hwnd, true);
                 // 物理タッチパッド等で実カーソルだけが動いても、穴が
                 // 追従するよう見張る (タイマ 7)
                 SetTimer(hwnd, 7, 50, 0);
             }
             Mode::Hidden => {
-                // 移動モードの対象も畳む (残すと次回表示時に移動モードの
-                // ままになってしまう)
-                st.edit_target = 0;
                 KillTimer(hwnd, 7);
                 SetWindowRgn(hwnd, 0, 1);
                 ShowWindow(hwnd, SW_HIDE);
@@ -397,55 +409,81 @@ pub(crate) fn on_pointer(hwnd: Hwnd, msg: u32, w: usize) {
 /// カーソルと同じ相対移動 (指の移動量 x 倍率) で動く。タップで決定して
 /// 設定画面へ戻る
 fn move_pointer(hwnd: Hwnd, msg: u32, x: f32, y: f32, now: u64) {
-    let st = state();
+    // 状態の借用は短く区切る (mcp_rect / hint_box / render_overlay /
+    // save_settings は内部で state() を取り直すため、値を出し入れ
+    // するたびに借り直す)
     match msg {
         WM_POINTERDOWN => {
+            let st = state();
             st.move_last_x = x;
             st.move_last_y = y;
             st.move_acc = 0.0;
         }
         WM_POINTERUPDATE => {
-            let (dx, dy) = (x - st.move_last_x, y - st.move_last_y);
-            st.move_last_x = x;
-            st.move_last_y = y;
-            st.move_acc += dx.abs() + dy.abs();
-            let gain = st.gain;
-            if st.edit_target == 1 {
+            let (dx, dy, target, gain) = {
+                let st = state();
+                let d = (x - st.move_last_x, y - st.move_last_y);
+                st.move_last_x = x;
+                st.move_last_y = y;
+                st.move_acc += d.0.abs() + d.1.abs();
+                (d.0, d.1, st.edit_target, st.gain)
+            };
+            if target == 1 {
                 let wa = work_area();
+                let st = state();
                 st.kb_fx = (st.kb_fx + dx * gain / (wa.right - wa.left) as f32).clamp(0.0, 1.0);
                 st.kb_fy = (st.kb_fy + dy * gain / (wa.bottom - wa.top) as f32).clamp(0.0, 1.0);
-            } else if st.edit_target == 3 {
+            } else if target == 3 {
                 // 未設定 (負) のままなら、今のアンカー位置を実数化してから動かす
-                if st.mcp_fx < 0.0 {
+                if state().mcp_fx < 0.0 {
                     let mr = mcp_rect();
                     let wa0 = work_area();
+                    let st = state();
                     st.mcp_fx = (mr.left - wa0.left) as f32 / (wa0.right - wa0.left) as f32;
                     st.mcp_fy = (mr.top - wa0.top) as f32 / (wa0.bottom - wa0.top) as f32;
                 }
                 let wa = work_area();
+                let st = state();
                 st.mcp_fx = (st.mcp_fx + dx * gain / (wa.right - wa.left) as f32).clamp(0.0, 1.0);
                 st.mcp_fy = (st.mcp_fy + dy * gain / (wa.bottom - wa.top) as f32).clamp(0.0, 1.0);
             } else {
                 // 中央寄せ (fx が負) のままなら、現在位置を実数化してから動かす
-                if st.hint_fx < 0.0 {
+                if state().hint_fx < 0.0 {
                     let hb = hint_box();
                     let sr0 = screen_rect();
+                    let st = state();
                     st.hint_fx = (hb.left - sr0.left) as f32 / (sr0.right - sr0.left) as f32;
                     st.hint_fy = (hb.top - sr0.top) as f32 / (sr0.bottom - sr0.top) as f32;
                 }
                 let sr = screen_rect();
+                let st = state();
                 st.hint_fx = (st.hint_fx + dx * gain / (sr.right - sr.left) as f32).clamp(0.0, 1.0);
                 st.hint_fy = (st.hint_fy + dy * gain / (sr.bottom - sr.top) as f32).clamp(0.0, 1.0);
             }
-            if now.saturating_sub(st.edit_last_render) >= 16 {
-                st.edit_last_render = now;
+            let due = {
+                let st = state();
+                if now.saturating_sub(st.edit_last_render) >= 16 {
+                    st.edit_last_render = now;
+                    true
+                } else {
+                    false
+                }
+            };
+            if due {
                 render_overlay(hwnd);
             }
         }
         WM_POINTERUP => {
-            if st.move_acc < 12.0 {
+            let tap = {
+                let st = state();
+                let tap = st.move_acc < 12.0;
+                if tap {
+                    st.edit_target = 0;
+                }
+                tap
+            };
+            if tap {
                 // タップ = 決定。保存して設定画面へ戻る
-                st.edit_target = 0;
                 save_settings();
                 render_overlay(hwnd);
                 let main = unsafe { SETTINGS_MAIN };
@@ -606,13 +644,17 @@ fn reassert_cursor() {
 }
 
 pub(crate) fn on_post_up_timer(hwnd: Hwnd) {
-    let st = state();
-    if !st.contacts.is_empty() || st.post_up_left == 0 {
-        st.post_up_left = 0;
-        unsafe { KillTimer(hwnd, 5) };
-        return;
+    // reassert_cursor は内部で state() を取り直すので借用を重ねない
+    {
+        let st = state();
+        if !st.contacts.is_empty() || st.post_up_left == 0 {
+            st.post_up_left = 0;
+            unsafe { KillTimer(hwnd, 5) };
+            return;
+        }
     }
     reassert_cursor();
+    let st = state();
     st.post_up_left -= 1;
     if st.post_up_left == 0 {
         unsafe { KillTimer(hwnd, 5) };
