@@ -307,14 +307,14 @@ pub(crate) fn open_settings(main: Hwnd) {
         let swatch = make_control(hwnd, "STATIC", "", 0, sc(134), sc(cy + 172), sc(36), sc(28), IDC_COLOR_SWATCH, ui_font);
         pad.push(swatch);
         pad.push(make_control(hwnd, "BUTTON", "フォント", 0, sc(196), sc(cy + 172), sc(110), sc(28), IDC_FONT_BTN, ui_font));
-        // MCP ボタンはパッドの要素 (キーボードボタン・ヘルプと同列) なので、
-        // その設定は MCP タブではなくパッドタブの3番目のグループに置く
+        // MCP呼び出しパッドはパッドの要素 (キーボードボタン・ヘルプと同列)
+        // なので、その設定は MCP タブではなくパッドタブの3番目のグループに置く
         let chk_mcp_show = make_control(hwnd, "BUTTON", "MCP呼び出しパッドを表示する", BS_AUTOCHECKBOX, sc(16), sc(cy + 212), sc(484), sc(24), IDC_MCP_SHOW, ui_font);
         pad.push(chk_mcp_show);
         pad.push(make_control(hwnd, "BUTTON", "表示位置を調整", 0, sc(36), sc(cy + 242), sc(180), sc(28), IDC_MOVE_MCP, ui_font));
         // --- MCPタブ ---
         // ブリッジ連携の設定だけをこのタブに集約する
-        mcp.push(make_control(hwnd, "STATIC", "MCP 連携", 0, sc(16), sc(cy), sc(460), sc(18), 0, ui_font));
+        mcp.push(make_control(hwnd, "STATIC", "MCP連携", 0, sc(16), sc(cy), sc(460), sc(18), 0, ui_font));
         mcp.push(make_control(hwnd, "STATIC", "", 0, sc(16), sc(cy + 26), sc(300), sc(26), IDC_MCP_STATUS, ui_font));
         mcp.push(make_control(hwnd, "BUTTON", "インストール", 0, sc(332), sc(cy + 22), sc(168), sc(30), IDC_MCP_INSTALL, ui_font));
         mcp.push(make_control(hwnd, "STATIC", "", 0, sc(16), sc(cy + 64), sc(300), sc(26), IDC_MCP_APP_STATUS, ui_font));
@@ -389,7 +389,9 @@ pub(crate) fn open_settings(main: Hwnd) {
 /// (呼び出し側は、位置調整など保存を前提にする操作を中止する)
 fn settings_save(hwnd: Hwnd) -> bool {
     use touch_cursor::logic::Autostart;
-    let ui = unsafe { SETTINGS_UI.as_ref() }.unwrap();
+    let Some(ui) = (unsafe { SETTINGS_UI.as_ref() }) else {
+        return false;
+    };
     let target = if !get_check(ui.chk_autostart) {
         Autostart::Off
     } else if get_check(ui.radio_admin) {

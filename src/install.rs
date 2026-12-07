@@ -13,6 +13,7 @@ use crate::ffi::{
     ERROR_ALREADY_EXISTS,
     GetExitCodeProcess,
     GetLastError,
+    GetLongPathNameW,
     GetModuleFileNameW,
     Guid,
     HKEY_CURRENT_USER,
@@ -192,6 +193,28 @@ fn set_ini_version(dir: &std::path::Path, ver: &str) {
     let _ = std::fs::write(&path, out);
 }
 
+/// パス比較用の正規化: `\\?\` プレフィックスを外し、
+/// GetLongPathNameW で 8.3 短縮名を長い名前に直してから小文字化する。
+/// 正規化できない (対象が存在しない等) ときはプレフィックス除去までで比べる
+fn normalize_path(p: &std::path::Path) -> String {
+    let s = p.to_string_lossy().into_owned();
+    let stripped = match s.strip_prefix(r"\\?\") {
+        Some(rest) => match rest.strip_prefix("UNC\\") {
+            Some(unc) => format!(r"\\{}", unc),
+            None => rest.to_string(),
+        },
+        None => s,
+    };
+    let w = wide(&stripped);
+    let mut buf = vec![0u16; 32768];
+    let n = unsafe { GetLongPathNameW(w.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+    if n > 0 && (n as usize) <= buf.len() {
+        String::from_utf16_lossy(&buf[..n as usize]).to_lowercase()
+    } else {
+        stripped.to_lowercase()
+    }
+}
+
 /// 起動役: 配置先以外から起動されたら、自分を配置先
 /// (%LocalAppData%\TouchCursor) へ置いて配置先から起動し直す。
 /// true を返したら、このプロセスは役目を終えて終了する
@@ -202,7 +225,7 @@ pub(crate) fn bootstrap() -> bool {
     };
     let dir = install_dir();
     let target = dir.join("TouchCursor.exe");
-    if cur.to_string_lossy().eq_ignore_ascii_case(&target.to_string_lossy()) {
+    if normalize_path(&cur) == normalize_path(&target) {
         return false; // 配置先から起動された = 本体
     }
     let _ = std::fs::create_dir_all(&dir);

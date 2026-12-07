@@ -7,7 +7,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::ffi::{
     CREATE_NO_WINDOW,
     CloseHandle,
+    DuplicateHandle,
     EnableWindow,
+    GetCurrentProcess,
     GetDlgItem,
     Hwnd,
     IDC_MCP_APP_STATUS,
@@ -20,10 +22,8 @@ use crate::ffi::{
     MB_OKCANCEL,
     MessageBoxW,
     NIM_MODIFY,
-    OpenProcess,
     PostMessageW,
     Rect,
-    SYNCHRONIZE,
     SetWindowTextW,
     Shell_NotifyIconW,
     WM_MCP_CHILD_EXITED,
@@ -38,7 +38,7 @@ use crate::pad::{BTN_SIZE, kb_rect, set_mode, work_area};
 use crate::tray::{tray_data};
 use crate::updater::{curl_err, parse_version};
 use crate::ui::{msgbox, wide};
-/// MCP ボタン (キーボードボタンの左隣)。押すとブリッジを起動するだけ。
+/// MCP呼び出しパッド (キーボードボタンの左隣)。押すとブリッジを起動するだけ。
 /// 範囲の選択や窓の制御はブリッジ側の窓で行う (TC 側は最小限)
 pub(crate) fn mcp_rect() -> Rect {
     let st = state();
@@ -85,9 +85,12 @@ pub(crate) fn launch_mcp(hwnd: Hwnd) {
     }
     match std::process::Command::new(&path).spawn() {
         Ok(child) => {
-            let pid = child.id();
+            // 監視スレッドへは Child のプロセスハンドルを複製して渡す。
+            // PID から開き直すと、起動直後に stop_mcp が走った場合や
+            // PID の再利用と競合し得るので、ハンドル経由に統一する
+            let watch = duplicate_process_handle(&child);
             state().mcp_child = Some(child);
-            spawn_mcp_watcher(hwnd, pid);
+            spawn_mcp_watcher(hwnd, watch);
             enter_mcp(hwnd);
         }
         Err(_) => unsafe {
@@ -195,18 +198,32 @@ pub(crate) fn watch_mcp(hwnd: Hwnd) {
     }
 }
 
+/// Child のプロセスハンドルを複製する (監視スレッドへ渡す用)。
+/// Child の所有権は状態側に残したままにできる。失敗したら 0
+fn duplicate_process_handle(child: &std::process::Child) -> isize {
+    use std::os::windows::io::AsRawHandle;
+    unsafe {
+        let me = GetCurrentProcess();
+        let mut dup: isize = 0;
+        // DUPLICATE_SAME_ACCESS = 0x0000_0002
+        if DuplicateHandle(me, child.as_raw_handle() as isize, me, &mut dup, 0, 0, 0x0000_0002) == 0 {
+            return 0;
+        }
+        dup
+    }
+}
+
 /// 子プロセスの終了を監視スレッドで待つ。スレッドはプロセス
 /// ハンドルで待つだけで、状態には触らない。終わったら本体窓へ
 /// 通知し、後始末は UI スレッド側 (on_mcp_child_exited) が行う。
-/// PID から開くので Child の所有権は状態側に残したままにできる
-fn spawn_mcp_watcher(main: Hwnd, pid: u32) {
+/// 待つのは launch 時に複製したハンドルで、PID から開き直さない
+fn spawn_mcp_watcher(main: Hwnd, handle: isize) {
+    if handle == 0 {
+        return; // 複製できなければタイマの定期確認が拾う
+    }
     std::thread::spawn(move || unsafe {
-        let h = OpenProcess(SYNCHRONIZE, 0, pid);
-        if h == 0 {
-            return; // 開けなければタイマの定期確認が拾う
-        }
-        WaitForSingleObject(h, INFINITE);
-        CloseHandle(h);
+        WaitForSingleObject(handle, INFINITE);
+        CloseHandle(handle);
         PostMessageW(main, WM_MCP_CHILD_EXITED, 0, 0);
     });
 }
@@ -506,7 +523,7 @@ pub(crate) fn on_install_done(main: Hwnd) {
                 msgbox(
                     main,
                     &format!(
-                        "TouchCursorMCP {} をインストールしました。\nパッドの MCP ボタンから起動できます。",
+                        "TouchCursorMCP {} をインストールしました。\nパッドのMCP呼び出しパッドから起動できます。",
                         tag
                     ),
                     MB_OK,

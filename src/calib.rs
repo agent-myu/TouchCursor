@@ -439,7 +439,7 @@ fn calib_paint(hwnd: Hwnd) {
             ),
             2 => (
                 "2. ダブルタップしてください".to_string(),
-                format!("ふだん通りの速さで 3 回。間隔を測って、クリックの仲裁ウィンドウを決めます。\n\n{}", dots(c.count)),
+                format!("ふだん通りの速さで 3 回。間隔を測って、クリックの判定待ち時間を決めます。\n\n{}", dots(c.count)),
             ),
             3 => (
                 "3. 長押ししてください".to_string(),
@@ -457,7 +457,7 @@ fn calib_paint(hwnd: Hwnd) {
                 (
                     "結果".to_string(),
                     format!(
-                        "ダブルタップ間隔: 最大 {iv_max}ms / ドラッグの2回目まで: 最大 {div_max}ms\n→ クリック仲裁ウィンドウ: {}ms\n\n長押し: 最短 {hold_min}ms\n→ 長押し判定: {}ms\n\nタッチ中のブレ実測 → 無視する量 (デッドゾーン): {:.0}px\n\n（参考）タップ時間: 平均 {tap_avg}ms",
+                        "ダブルタップ間隔: 最大 {iv_max}ms / ドラッグの2回目まで: 最大 {div_max}ms\n→ クリック判定待ち時間: {}ms\n\n長押し: 最短 {hold_min}ms\n→ 長押し判定: {}ms\n\nタッチ中のブレ実測 → 無視する量 (デッドゾーン): {:.0}px\n\n（参考）タップ時間: 平均 {tap_avg}ms",
                         c.new_arb, c.new_longpress, c.new_tap_move
                     ),
                 )

@@ -301,73 +301,33 @@ extern "system" {
         blend: *const BlendFunction,
         flags: u32,
     ) -> i32;
+    pub(crate) fn SendMessageW(hwnd: Hwnd, msg: u32, w: usize, l: isize) -> Lresult;
+    pub(crate) fn EnableWindow(hwnd: Hwnd, enable: i32) -> i32;
 }
 
 #[link(name = "shell32")]
 extern "system" {
     pub(crate) fn Shell_NotifyIconW(msg: u32, data: *mut NotifyIconDataW) -> i32;
-}
-
-#[link(name = "kernel32")]
-extern "system" {
-    pub(crate) fn CreateMutexW(attrs: *mut c_void, initial_owner: i32, name: *const u16) -> isize;
-    pub(crate) fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
-    pub(crate) fn CloseHandle(handle: isize) -> i32;
-    pub(crate) fn GetLastError() -> u32;
-    pub(crate) fn GetModuleFileNameW(module: isize, buf: *mut u16, size: u32) -> u32;
-    pub(crate) fn WaitForSingleObject(handle: isize, ms: u32) -> u32;
-    pub(crate) fn GetExitCodeProcess(handle: isize, code: *mut u32) -> i32;
-}
-
-#[link(name = "user32")]
-extern "system" {
-    pub(crate) fn SendMessageW(hwnd: Hwnd, msg: u32, w: usize, l: isize) -> Lresult;
-    pub(crate) fn EnableWindow(hwnd: Hwnd, enable: i32) -> i32;
-}
-
-#[link(name = "gdi32")]
-extern "system" {
-    pub(crate) fn GetStockObject(obj: i32) -> isize;
-}
-
-#[link(name = "advapi32")]
-extern "system" {
-    pub(crate) fn RegOpenKeyExW(key: isize, sub: *const u16, opts: u32, sam: u32, result: *mut isize) -> i32;
-    pub(crate) fn RegSetValueExW(key: isize, name: *const u16, res: u32, typ: u32, data: *const u8, cb: u32) -> i32;
-    pub(crate) fn RegDeleteValueW(key: isize, name: *const u16) -> i32;
-    pub(crate) fn RegCloseKey(key: isize) -> i32;
-    pub(crate) fn OpenProcessToken(process: isize, access: u32, token: *mut isize) -> i32;
-    pub(crate) fn GetTokenInformation(token: isize, class: u32, info: *mut c_void, len: u32, ret_len: *mut u32) -> i32;
-}
-
-#[repr(C)]
-pub(crate) struct ShellExecuteInfoW {
-    pub(crate) cb_size: u32,
-    pub(crate) f_mask: u32,
-    pub(crate) hwnd: Hwnd,
-    pub(crate) lp_verb: *const u16,
-    pub(crate) lp_file: *const u16,
-    pub(crate) lp_parameters: *const u16,
-    pub(crate) lp_directory: *const u16,
-    pub(crate) n_show: i32,
-    pub(crate) h_inst_app: isize,
-    pub(crate) lp_id_list: *mut c_void,
-    pub(crate) lp_class: *const u16,
-    pub(crate) hkey_class: isize,
-    pub(crate) dw_hot_key: u32,
-    pub(crate) h_icon: isize,
-    pub(crate) h_process: isize,
-}
-
-#[link(name = "shell32")]
-extern "system" {
     pub(crate) fn ShellExecuteExW(info: *mut ShellExecuteInfoW) -> i32;
     pub(crate) fn ShellExecuteW(hwnd: Hwnd, op: *const u16, file: *const u16, params: *const u16, dir: *const u16, show: i32) -> isize;
     pub(crate) fn SHGetKnownFolderPath(id: *const Guid, flags: u32, token: isize, path: *mut *mut u16) -> i32;
 }
 
+#[link(name = "kernel32")]
+extern "system" {
+    pub(crate) fn CreateMutexW(attrs: *mut c_void, initial_owner: i32, name: *const u16) -> isize;
+    pub(crate) fn CloseHandle(handle: isize) -> i32;
+    pub(crate) fn GetLastError() -> u32;
+    pub(crate) fn GetModuleFileNameW(module: isize, buf: *mut u16, size: u32) -> u32;
+    pub(crate) fn WaitForSingleObject(handle: isize, ms: u32) -> u32;
+    pub(crate) fn GetExitCodeProcess(handle: isize, code: *mut u32) -> i32;
+    pub(crate) fn DuplicateHandle(src_proc: isize, src: isize, dst_proc: isize, dst: *mut isize, access: u32, inherit: i32, opts: u32) -> i32;
+    pub(crate) fn GetLongPathNameW(short_path: *const u16, long_path: *mut u16, buf_len: u32) -> u32;
+}
+
 #[link(name = "gdi32")]
 extern "system" {
+    pub(crate) fn GetStockObject(obj: i32) -> isize;
     pub(crate) fn GetObjectW(obj: isize, size: i32, buf: *mut c_void) -> i32;
     pub(crate) fn SetBkColor(hdc: isize, color: u32) -> u32;
     pub(crate) fn GetTextExtentPoint32W(hdc: isize, text: *const u16, len: i32, size: *mut TextSize) -> i32;
@@ -395,6 +355,36 @@ extern "system" {
         offset: u32,
     ) -> isize;
     pub(crate) fn DeleteDC(hdc: isize) -> i32;
+}
+
+#[link(name = "advapi32")]
+extern "system" {
+    pub(crate) fn RegOpenKeyExW(key: isize, sub: *const u16, opts: u32, sam: u32, result: *mut isize) -> i32;
+    pub(crate) fn RegSetValueExW(key: isize, name: *const u16, res: u32, typ: u32, data: *const u8, cb: u32) -> i32;
+    pub(crate) fn RegDeleteValueW(key: isize, name: *const u16) -> i32;
+    pub(crate) fn RegCloseKey(key: isize) -> i32;
+    pub(crate) fn OpenProcessToken(process: isize, access: u32, token: *mut isize) -> i32;
+    pub(crate) fn GetTokenInformation(token: isize, class: u32, info: *mut c_void, len: u32, ret_len: *mut u32) -> i32;
+    pub(crate) fn RegQueryValueExW(key: isize, name: *const u16, res: *mut u32, typ: *mut u32, data: *mut u8, len: *mut u32) -> i32;
+}
+
+#[repr(C)]
+pub(crate) struct ShellExecuteInfoW {
+    pub(crate) cb_size: u32,
+    pub(crate) f_mask: u32,
+    pub(crate) hwnd: Hwnd,
+    pub(crate) lp_verb: *const u16,
+    pub(crate) lp_file: *const u16,
+    pub(crate) lp_parameters: *const u16,
+    pub(crate) lp_directory: *const u16,
+    pub(crate) n_show: i32,
+    pub(crate) h_inst_app: isize,
+    pub(crate) lp_id_list: *mut c_void,
+    pub(crate) lp_class: *const u16,
+    pub(crate) hkey_class: isize,
+    pub(crate) dw_hot_key: u32,
+    pub(crate) h_icon: isize,
+    pub(crate) h_process: isize,
 }
 
 pub(crate) const ULW_ALPHA: u32 = 0x0000_0002;
@@ -593,11 +583,6 @@ extern "system" {
     pub(crate) fn DwmSetWindowAttribute(hwnd: Hwnd, attr: u32, value: *const c_void, size: u32) -> i32;
 }
 
-#[link(name = "advapi32")]
-extern "system" {
-    pub(crate) fn RegQueryValueExW(key: isize, name: *const u16, res: *mut u32, typ: *mut u32, data: *mut u8, len: *mut u32) -> i32;
-}
-
 pub(crate) const IDC_AUTOSTART: usize = 2001;
 pub(crate) const IDC_SCOPE_USER: usize = 2002;
 pub(crate) const IDC_SCOPE_ADMIN: usize = 2003;
@@ -624,7 +609,6 @@ pub(crate) const IDC_HINT_SHOW: usize = 2014;
 pub(crate) const IDC_HINT_TEXT: usize = 2015;
 pub(crate) const IDC_COLOR_BTN: usize = 2016;
 pub(crate) const IDC_COLOR_SWATCH: usize = 2017;
-pub(crate) const SYNCHRONIZE: u32 = 0x0010_0000;
 pub(crate) const INFINITE: u32 = 0xFFFF_FFFF;
 // MCP 連携のアプリ内メッセージ (WM_APP + 0x50〜)。ワーカー／監視
 // スレッドから UI スレッドへ結果や状態変化を伝えるのに使う

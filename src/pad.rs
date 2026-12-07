@@ -500,7 +500,7 @@ fn move_pointer(hwnd: Hwnd, msg: u32, x: f32, y: f32, now: u64) {
 
 fn contact_down(hwnd: Hwnd, id: u32, x: f32, y: f32, now: u64) {
     if state().mode == Mode::Pad && state().mcp_show {
-        // MCPボタン: ブリッジを起動する (範囲の選択はブリッジ側)
+        // MCP呼び出しパッド: ブリッジを起動する (範囲の選択はブリッジ側)
         let mr = mcp_rect();
         if x >= mr.left as f32 && x < mr.right as f32 && y >= mr.top as f32 && y < mr.bottom as f32 {
             launch_mcp(hwnd);
@@ -835,7 +835,7 @@ pub(crate) fn render_overlay(hwnd: Hwnd) {
         DeleteObject(kwhite);
         }
 
-        // MCPボタン: 濃いグレー地に "MCP" の文字
+        // MCP呼び出しパッド: 濃いグレー地に "MCP" の文字
         if state().mcp_show {
             let mr = mcp_rect();
             let mgray = CreateSolidBrush(0x00404040);
@@ -869,7 +869,7 @@ pub(crate) fn render_overlay(hwnd: Hwnd) {
             let gtext = if state().edit_target == 1 {
                 "仮想キーボード呼び出しパッドを移動中: スワイプで移動、タップで決定"
             } else if state().edit_target == 3 {
-                "MCPボタンを移動中: スワイプで移動、タップで決定"
+                "MCP呼び出しパッドを移動中: スワイプで移動、タップで決定"
             } else {
                 "ヘルプを移動中: スワイプで移動、タップで決定"
             };
