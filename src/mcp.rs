@@ -61,7 +61,7 @@ pub(crate) fn launch_mcp(hwnd: Hwnd) {
         unsafe {
             MessageBoxW(
                 0,
-                wide("TouchCursorMCP.exe が同じフォルダにありません。\nブリッジの exe を TouchCursor と同じ場所に置いてください。").as_ptr(),
+                wide("TouchCursorMCP.exe が同じフォルダにありません。\nTouchCursorMCP.exe を TouchCursor と同じ場所に置いてください。").as_ptr(),
                 wide("TouchCursor").as_ptr(),
                 0x40, // MB_ICONINFORMATION
             );
