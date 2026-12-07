@@ -77,10 +77,24 @@ pub(crate) fn check_update(hwnd: Hwnd) {
     });
 }
 
+/// releases/latest の URL。末尾に時刻のクエリを付けて、
+/// 経路上のキャッシュが古いリダイレクトを返し続けるのを避ける
+/// (DE100 のモバイル回線で rc の公開後もしばらく旧タグを
+/// 返した実測あり)。リダイレクト先の URL にはクエリは
+/// 引き継がれないので、タグの読み取りには影響しない
+pub(crate) fn latest_url(repo: &str) -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format!("https://github.com/agent-myu/{}/releases/latest?t={}", repo, secs)
+}
+
 /// 最新版の確認 (ワーカー側。UI と状態には触らない)。
 /// GitHub API は使わない (レート制限回避)。
 /// releases/latest のリダイレクト先 URL 末尾が最新タグ
 fn check_latest() -> UpdateMsg {
+    let url = latest_url("TouchCursor");
     let out = std::process::Command::new("curl.exe")
         .args([
             "-fsSL",
@@ -92,7 +106,7 @@ fn check_latest() -> UpdateMsg {
             "NUL",
             "-w",
             "%{url_effective}",
-            "https://github.com/agent-myu/TouchCursor/releases/latest",
+            url.as_str(),
         ])
         .creation_flags(CREATE_NO_WINDOW)
         .output();
