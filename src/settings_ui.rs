@@ -95,7 +95,7 @@ use crate::state::{Mode, save_settings, state};
 use crate::install::{apply_autostart, create_desktop_shortcut, shortcut_path};
 use crate::pad::{render_overlay, set_mode, swap_rb};
 use crate::mcp::{install_abandon, install_mcp, on_install_checked, on_install_done, refresh_mcp_status, restart_mcp};
-use crate::updater::{check_update};
+use crate::updater::{check_update, sync_update_button};
 use crate::ui::{
     get_check,
     make_control,
@@ -339,6 +339,7 @@ pub(crate) fn open_settings(main: Hwnd) {
         set_check(chk_mcp_show, st.mcp_show);
         SetWindowTextW(edit_text, wide(&st.hint_text).as_ptr());
         refresh_mcp_status(hwnd);
+        sync_update_button(hwnd);
         let color_brush = CreateSolidBrush(swap_rb(st.hint_color));
         let dark0 = system_dark_mode();
         let (bg0, text0) = theme_colors(dark0);

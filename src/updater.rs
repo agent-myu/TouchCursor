@@ -7,7 +7,10 @@ use crate::ffi::{
     CREATE_NO_WINDOW,
     CloseHandle,
     DestroyWindow,
+    EnableWindow,
+    GetDlgItem,
     Hwnd,
+    IDC_UPDATE_CHECK,
     IDOK,
     MB_OK,
     MB_OKCANCEL,
@@ -15,6 +18,7 @@ use crate::ffi::{
     WM_UPDATE_CHECKED,
     WM_UPDATE_DOWNLOADED,
 };
+use crate::settings_ui::settings_hwnd;
 use crate::state::{state};
 use crate::install::{MUTEX_HANDLE};
 use crate::tray::{refresh_tray_icon, tray_modify_icon};
@@ -70,6 +74,7 @@ pub(crate) fn check_update(hwnd: Hwnd) {
     }
     let _ = take_update_result();
     tray_modify_icon(hwnd, state().icon_upd); // 確認中は青アイコン
+    set_update_button_enabled(false); // 設定画面のボタンも実行中は非活性に
     std::thread::spawn(move || {
         let msg = check_latest();
         store_update_result(msg);
@@ -226,5 +231,30 @@ pub(crate) fn on_update_downloaded(hwnd: Hwnd) {
 /// アップデート確認の締め (UI スレッド)：アイコンと実行中フラグを戻す
 fn finish_update(hwnd: Hwnd) {
     UPDATE_BUSY.store(false, Ordering::SeqCst);
+    set_update_button_enabled(true);
     refresh_tray_icon(hwnd);
+}
+
+/// 設定画面の「アップデートを確認」ボタンの有効／無効を切り替える
+/// (設定画面が開いていなければ何もしない)
+fn set_update_button_enabled(on: bool) {
+    let s = settings_hwnd();
+    if s != 0 {
+        unsafe {
+            let h = GetDlgItem(s, IDC_UPDATE_CHECK as i32);
+            if h != 0 {
+                EnableWindow(h, on as i32);
+            }
+        }
+    }
+}
+
+/// 設定画面を開いた時点で確認中なら、ボタンの状態を実態に合わせる
+pub(crate) fn sync_update_button(settings_hwnd: Hwnd) {
+    unsafe {
+        let h = GetDlgItem(settings_hwnd, IDC_UPDATE_CHECK as i32);
+        if h != 0 {
+            EnableWindow(h, (!UPDATE_BUSY.load(Ordering::SeqCst)) as i32);
+        }
+    }
 }
