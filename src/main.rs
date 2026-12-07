@@ -56,6 +56,7 @@ use crate::ffi::{
     WM_DESTROY,
     WM_HOTKEY,
     WM_LBUTTONUP,
+    WM_MCP_CHILD_EXITED,
     WM_PAINT,
     WM_POINTERDOWN,
     WM_POINTERUP,
@@ -90,7 +91,7 @@ use crate::tray::{
     tray_data,
     tray_menu,
 };
-use crate::mcp::{launch_mcp, watch_mcp};
+use crate::mcp::{launch_mcp, on_mcp_child_exited, watch_mcp};
 use crate::ui::{wide};
 use crate::calib::{open_calibration};
 // ---------- ウィンドウプロシージャ ----------
@@ -142,6 +143,11 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w: usize, l: isize) -> 
                 }
                 _ => {}
             }
+            0
+        }
+        WM_MCP_CHILD_EXITED => {
+            // 監視スレッドからの通知。後始末は on_mcp_child_exited が行う
+            on_mcp_child_exited(hwnd);
             0
         }
         WM_TIMER => {
@@ -319,7 +325,8 @@ fn main() {
         RegisterHotKey(hwnd, HOTKEY_QUIT, MOD_CONTROL | MOD_ALT, VK_Q as u32);
         let mut d = tray_data(hwnd);
         Shell_NotifyIconW(NIM_ADD, &mut d);
-        // MCP中フラグの監視 (1秒ごと)
+        // MCP中フラグの監視 (1秒ごと)。本命は監視スレッドの通知で、
+        // これはスレッドが立てられなかった場合の保険
         SetTimer(hwnd, 9, 1000, 0);
         // 起動時はトレイ常駐が既定。パッドは設定 (start_pad) がオンの
         // ときだけ最初から出す

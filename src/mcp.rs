@@ -1,8 +1,12 @@
 //! TouchCursorMCP 連携 (main.rs から機械的に分割。振る舞い変更なし)
 
 use std::os::windows::process::CommandExt;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use crate::ffi::{
     CREATE_NO_WINDOW,
+    CloseHandle,
+    EnableWindow,
     GetDlgItem,
     Hwnd,
     IDC_MCP_APP_STATUS,
@@ -10,14 +14,23 @@ use crate::ffi::{
     IDC_MCP_RESTART,
     IDC_MCP_STATUS,
     IDOK,
+    INFINITE,
     MB_OK,
     MB_OKCANCEL,
     MessageBoxW,
     NIM_MODIFY,
+    OpenProcess,
+    PostMessageW,
     Rect,
+    SYNCHRONIZE,
     SetWindowTextW,
     Shell_NotifyIconW,
+    WM_MCP_CHILD_EXITED,
+    WM_MCP_INSTALL_CHECKED,
+    WM_MCP_INSTALL_DONE,
+    WaitForSingleObject,
 };
+use crate::settings_ui::settings_hwnd;
 use crate::state::{Mode, save_settings, settings_path, state};
 use crate::pad::{BTN_SIZE, kb_rect, set_mode, work_area};
 use crate::tray::{tray_data};
@@ -70,7 +83,9 @@ pub(crate) fn launch_mcp(hwnd: Hwnd) {
     }
     match std::process::Command::new(&path).spawn() {
         Ok(child) => {
+            let pid = child.id();
             state().mcp_child = Some(child);
+            spawn_mcp_watcher(hwnd, pid);
             enter_mcp(hwnd);
         }
         Err(_) => unsafe {
@@ -135,7 +150,8 @@ pub(crate) fn restart_mcp(main: Hwnd) {
     launch_mcp(main);
 }
 
-/// タイマから子プロセスの終了を見張る
+/// 子プロセスの終了を見張る (タイマの定期確認と、監視スレッドからの
+/// 通知の両方から呼ばれる。終わっていれば後始末をする)
 pub(crate) fn watch_mcp(hwnd: Hwnd) {
     let st = state();
     if !st.mcp_active {
@@ -151,11 +167,38 @@ pub(crate) fn watch_mcp(hwnd: Hwnd) {
     }
 }
 
+/// 子プロセスの終了を監視スレッドで待つ。スレッドはプロセス
+/// ハンドルで待つだけで、状態には触らない。終わったら本体窓へ
+/// 通知し、後始末は UI スレッド側 (on_mcp_child_exited) が行う。
+/// PID から開くので Child の所有権は状態側に残したままにできる
+fn spawn_mcp_watcher(main: Hwnd, pid: u32) {
+    std::thread::spawn(move || unsafe {
+        let h = OpenProcess(SYNCHRONIZE, 0, pid);
+        if h == 0 {
+            return; // 開けなければタイマの定期確認が拾う
+        }
+        WaitForSingleObject(h, INFINITE);
+        CloseHandle(h);
+        PostMessageW(main, WM_MCP_CHILD_EXITED, 0, 0);
+    });
+}
+
+/// 監視スレッドからの「子が終わった」通知 (本体窓が受ける)。
+/// 実態確認と後始末は watch_mcp に任せ、設定画面が開いていれば
+/// 表示の追いつき用に同じ通知を転送する
+pub(crate) fn on_mcp_child_exited(main: Hwnd) {
+    watch_mcp(main);
+    let s = settings_hwnd();
+    if s != 0 {
+        unsafe { PostMessageW(s, WM_MCP_CHILD_EXITED, 0, 0) };
+    }
+}
+
 // ---------- TouchCursorMCP 連携 ----------
 // 起動・監視・停止は launch_mcp / watch_mcp / stop_mcp (MCP ボタン近く) を参照
 
 /// MCP タブの表示を実態に合わせる。行ごとに状況とボタンを対応させる：
-/// 導入状況 (exe があるかどうかと記録済みの版) とボタン (インストール／更新)、
+/// 導入状況 (exe があるかどうかと記録済みの版) とボタン (インストール／アップデートを確認)、
 /// 動作状況 (自分の子として動いているかどうか) とボタン (起動／再起動)。
 /// 動作状況は TC から見た状態で、別に単独で動いている MCP は見えない
 pub(crate) fn refresh_mcp_status(settings_hwnd: Hwnd) {
@@ -180,15 +223,61 @@ pub(crate) fn refresh_mcp_status(settings_hwnd: Hwnd) {
             }
         };
         set(IDC_MCP_STATUS, &text);
-        set(IDC_MCP_INSTALL, if installed { "更新" } else { "インストール" });
+        set(IDC_MCP_INSTALL, if installed { "アップデートを確認" } else { "インストール" });
         set(IDC_MCP_APP_STATUS, app_text);
         set(IDC_MCP_RESTART, if state().mcp_active { "再起動" } else { "起動" });
     }
 }
 
-/// TouchCursorMCP の最新版を取得して自分のフォルダに配置する。
-/// 取得方法は自前アップデートと同じ (curl + tar、GitHub API は使わない)
-pub(crate) fn install_mcp(hwnd: Hwnd) {
+/// インストール／アップデート確認の結果受け渡し。
+/// ワーカーはネットワークとファイルだけを担当し、結果をこの
+/// スロットに入れて PostMessage で UI スレッドに知らせる。
+/// ダイアログと状態 (state) に触るのは UI スレッド側だけ
+enum InstallMsg {
+    CheckFailed(String),
+    Latest(String),
+    Available { tag: String, current: String },
+    Done(Result<String, String>),
+}
+
+static INSTALL_BUSY: AtomicBool = AtomicBool::new(false);
+static INSTALL_RESULT: Mutex<Option<InstallMsg>> = Mutex::new(None);
+
+fn store_install_result(msg: InstallMsg) {
+    if let Ok(mut slot) = INSTALL_RESULT.lock() {
+        *slot = Some(msg);
+    }
+}
+
+fn take_install_result() -> Option<InstallMsg> {
+    INSTALL_RESULT.lock().ok().and_then(|mut slot| slot.take())
+}
+
+/// インストール／アップデート確認の入口 (UI スレッド)。
+/// 確認ワーカーを立ててすぐ戻る。結果は WM_MCP_INSTALL_CHECKED で
+/// on_install_checked が受ける
+pub(crate) fn install_mcp(settings_hwnd: Hwnd) {
+    if INSTALL_BUSY.swap(true, Ordering::SeqCst) {
+        return; // 実行中 (ボタンも無効化されている)
+    }
+    let _ = take_install_result(); // 前回の残りがあれば掃除
+    set_install_busy(settings_hwnd, "導入状況：確認中…");
+    // 記録済みの版と比較する (自前アップデートと同じ流儀)
+    let installed = if settings_path().with_file_name("TouchCursorMCP.exe").exists() {
+        state().mcp_version.clone()
+    } else {
+        String::new()
+    };
+    std::thread::spawn(move || {
+        let msg = check_latest(&installed);
+        store_install_result(msg);
+        unsafe { PostMessageW(settings_hwnd, WM_MCP_INSTALL_CHECKED, 0, 0) };
+    });
+}
+
+/// 最新版の確認 (ワーカー側。UI と状態には触らない)。
+/// 取得方法は自前アップデートと同じ (curl、GitHub API は使わない)
+fn check_latest(installed: &str) -> InstallMsg {
     let out = std::process::Command::new("curl.exe")
         .args([
             "-fsSL",
@@ -206,42 +295,66 @@ pub(crate) fn install_mcp(hwnd: Hwnd) {
         .output();
     let final_url = match out {
         Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
-        Ok(o) => {
-            msgbox(hwnd, &curl_err("MCP の情報を取得できませんでした", &o), MB_OK);
-            return;
-        }
+        Ok(o) => return InstallMsg::CheckFailed(curl_err("MCP の情報を取得できませんでした", &o)),
         Err(e) => {
-            msgbox(hwnd, &format!("curl.exe を起動できませんでした: {}", e), MB_OK);
-            return;
+            return InstallMsg::CheckFailed(format!("curl.exe を起動できませんでした: {}", e));
         }
     };
     let tag = match final_url.rsplit("/tag/").next() {
         Some(t) if t.starts_with('v') => t.to_string(),
-        _ => {
-            msgbox(hwnd, "最新版のタグを読み取れませんでした", MB_OK);
-            return;
-        }
+        _ => return InstallMsg::CheckFailed("最新版のタグを読み取れませんでした".to_string()),
     };
-    // 記録済みの版と比較する (自前アップデートと同じ流儀)
-    let installed = if settings_path().with_file_name("TouchCursorMCP.exe").exists() {
-        state().mcp_version.clone()
-    } else {
-        String::new()
-    };
-    if !installed.is_empty() {
-        if parse_version(&tag) <= parse_version(&installed) {
-            msgbox(hwnd, &format!("TouchCursorMCP は最新版です ({})", installed), MB_OK);
-            return;
-        }
-        if msgbox(
-            hwnd,
-            &format!("新しいバージョン {} があります（現在 {}）。更新しますか？", tag, installed),
-            MB_OKCANCEL,
-        ) != IDOK
-        {
-            return;
-        }
+    if !installed.is_empty() && parse_version(&tag) <= parse_version(installed) {
+        return InstallMsg::Latest(installed.to_string());
     }
+    InstallMsg::Available { tag, current: installed.to_string() }
+}
+
+/// 確認結果の受け取り (UI スレッド)。確認ダイアログを出し、
+/// 導入が決まれば導入ワーカーへ進む
+pub(crate) fn on_install_checked(settings_hwnd: Hwnd) {
+    match take_install_result() {
+        Some(InstallMsg::CheckFailed(m)) => {
+            msgbox(settings_hwnd, &m, MB_OK);
+            finish_install(settings_hwnd);
+        }
+        Some(InstallMsg::Latest(v)) => {
+            msgbox(settings_hwnd, &format!("TouchCursorMCP は最新版です ({})", v), MB_OK);
+            finish_install(settings_hwnd);
+        }
+        Some(InstallMsg::Available { tag, current }) => {
+            if current.is_empty() {
+                // 新規導入は確認なしでそのまま導入する (従来どおり)
+                start_install_apply(settings_hwnd, tag);
+            } else if msgbox(
+                settings_hwnd,
+                &format!("新しいバージョン {} があります（現在 {}）。更新しますか？", tag, current),
+                MB_OKCANCEL,
+            ) == IDOK
+            {
+                start_install_apply(settings_hwnd, tag);
+            } else {
+                finish_install(settings_hwnd);
+            }
+        }
+        _ => finish_install(settings_hwnd),
+    }
+}
+
+/// 導入ワーカーを立てる (UI スレッドから呼ぶ)。
+/// 結果は WM_MCP_INSTALL_DONE で on_install_done が受ける
+fn start_install_apply(settings_hwnd: Hwnd, tag: String) {
+    set_install_busy(settings_hwnd, "導入状況：導入中…");
+    std::thread::spawn(move || {
+        let result = apply_install(&tag).map(|_| tag);
+        store_install_result(InstallMsg::Done(result));
+        unsafe { PostMessageW(settings_hwnd, WM_MCP_INSTALL_DONE, 0, 0) };
+    });
+}
+
+/// 最新版を取得して自分のフォルダに配置する (ワーカー側。
+/// UI と状態には触らない)
+fn apply_install(tag: &str) -> Result<(), String> {
     let url = format!(
         "https://github.com/agent-myu/TouchCursorMCP/releases/download/{}/TouchCursorMCP.zip",
         tag
@@ -256,22 +369,15 @@ pub(crate) fn install_mcp(hwnd: Hwnd) {
         .output();
     match dl {
         Ok(o) if o.status.success() => {}
-        Ok(o) => {
-            msgbox(hwnd, &curl_err("ダウンロードに失敗しました", &o), MB_OK);
-            return;
-        }
-        Err(e) => {
-            msgbox(hwnd, &format!("curl.exe を起動できませんでした: {}", e), MB_OK);
-            return;
-        }
+        Ok(o) => return Err(curl_err("ダウンロードに失敗しました", &o)),
+        Err(e) => return Err(format!("curl.exe を起動できませんでした: {}", e)),
     }
     let ex = std::process::Command::new("tar.exe")
         .args(["-xf", zip.to_str().unwrap_or(""), "-C", dir.to_str().unwrap_or("")])
         .creation_flags(CREATE_NO_WINDOW)
         .status();
     if !matches!(ex, Ok(s) if s.success()) {
-        msgbox(hwnd, "展開に失敗しました", MB_OK);
-        return;
+        return Err("展開に失敗しました".to_string());
     }
     // 実行中でも差し替えられるよう、既存の exe はリネームで退ける
     let mut placed = 0;
@@ -287,23 +393,71 @@ pub(crate) fn install_mcp(hwnd: Hwnd) {
             let _ = std::fs::rename(&dst, &old);
         }
         if std::fs::copy(&srcf, &dst).is_err() {
-            msgbox(hwnd, "exe の配置に失敗しました", MB_OK);
-            return;
+            return Err("exe の配置に失敗しました".to_string());
         }
         placed += 1;
     }
     if placed == 0 {
-        msgbox(hwnd, "zip の中に exe が見つかりませんでした", MB_OK);
-        return;
+        return Err("zip の中に exe が見つかりませんでした".to_string());
     }
-    state().mcp_version = tag.clone();
-    save_settings();
-    msgbox(
-        hwnd,
-        &format!(
-            "TouchCursorMCP {} をインストールしました。\nパッドの MCP ボタンから起動できます。",
-            tag
-        ),
-        MB_OK,
-    );
+    Ok(())
+}
+
+/// 導入結果の受け取り (UI スレッド)。版の記録と保存はここで行う
+pub(crate) fn on_install_done(settings_hwnd: Hwnd) {
+    match take_install_result() {
+        Some(InstallMsg::Done(Ok(tag))) => {
+            state().mcp_version = tag.clone();
+            save_settings();
+            msgbox(
+                settings_hwnd,
+                &format!(
+                    "TouchCursorMCP {} をインストールしました。\nパッドの MCP ボタンから起動できます。",
+                    tag
+                ),
+                MB_OK,
+            );
+        }
+        Some(InstallMsg::Done(Err(m))) => {
+            msgbox(settings_hwnd, &m, MB_OK);
+        }
+        _ => {}
+    }
+    finish_install(settings_hwnd);
+}
+
+/// 設定画面が閉じられたときの後始末。実行中フラグと結果スロットを
+/// 空けておく (ワーカーが後から書いた結果は次回の入口で掃除される)
+pub(crate) fn install_abandon() {
+    INSTALL_BUSY.store(false, Ordering::SeqCst);
+    let _ = take_install_result();
+}
+
+/// 実行中の表示：2つのボタンを無効化し、導入状況の行に進み具合を出す
+fn set_install_busy(settings_hwnd: Hwnd, phase: &str) {
+    set_install_enabled(settings_hwnd, false);
+    unsafe {
+        let h = GetDlgItem(settings_hwnd, IDC_MCP_STATUS as i32);
+        if h != 0 {
+            SetWindowTextW(h, wide(phase).as_ptr());
+        }
+    }
+}
+
+fn set_install_enabled(settings_hwnd: Hwnd, on: bool) {
+    unsafe {
+        for id in [IDC_MCP_INSTALL, IDC_MCP_RESTART] {
+            let h = GetDlgItem(settings_hwnd, id as i32);
+            if h != 0 {
+                EnableWindow(h, on as i32);
+            }
+        }
+    }
+}
+
+/// インストール処理の締め (UI スレッド)：ボタンを戻し、表示を実態へ
+fn finish_install(settings_hwnd: Hwnd) {
+    INSTALL_BUSY.store(false, Ordering::SeqCst);
+    set_install_enabled(settings_hwnd, true);
+    refresh_mcp_status(settings_hwnd);
 }

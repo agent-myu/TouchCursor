@@ -248,6 +248,7 @@ extern "system" {
     pub(crate) fn TranslateMessage(msg: *const Msg) -> i32;
     pub(crate) fn DispatchMessageW(msg: *const Msg) -> Lresult;
     pub(crate) fn PostQuitMessage(code: i32);
+    pub(crate) fn PostMessageW(hwnd: Hwnd, msg: u32, w: usize, l: isize) -> i32;
     pub(crate) fn DestroyWindow(hwnd: Hwnd) -> i32;
     pub(crate) fn SetWindowPos(hwnd: Hwnd, after: Hwnd, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
     pub(crate) fn GetSystemMetrics(index: i32) -> i32;
@@ -310,6 +311,7 @@ extern "system" {
 #[link(name = "kernel32")]
 extern "system" {
     pub(crate) fn CreateMutexW(attrs: *mut c_void, initial_owner: i32, name: *const u16) -> isize;
+    pub(crate) fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
     pub(crate) fn CloseHandle(handle: isize) -> i32;
     pub(crate) fn GetLastError() -> u32;
     pub(crate) fn GetModuleFileNameW(module: isize, buf: *mut u16, size: u32) -> u32;
@@ -621,6 +623,13 @@ pub(crate) const IDC_HINT_SHOW: usize = 2014;
 pub(crate) const IDC_HINT_TEXT: usize = 2015;
 pub(crate) const IDC_COLOR_BTN: usize = 2016;
 pub(crate) const IDC_COLOR_SWATCH: usize = 2017;
+pub(crate) const SYNCHRONIZE: u32 = 0x0010_0000;
+pub(crate) const INFINITE: u32 = 0xFFFF_FFFF;
+// MCP 連携のアプリ内メッセージ (WM_APP + 0x50〜)。ワーカー／監視
+// スレッドから UI スレッドへ結果や状態変化を伝えるのに使う
+pub(crate) const WM_MCP_CHILD_EXITED: u32 = 0x8050;
+pub(crate) const WM_MCP_INSTALL_CHECKED: u32 = 0x8051;
+pub(crate) const WM_MCP_INSTALL_DONE: u32 = 0x8052;
 pub(crate) const WM_CTLCOLORSTATIC: u32 = 0x0138;
 pub(crate) const WM_COMMAND: u32 = 0x0111;
 pub(crate) const WM_SETFONT: u32 = 0x0030;

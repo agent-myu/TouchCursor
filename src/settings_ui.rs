@@ -76,6 +76,9 @@ use crate::ffi::{
     TcItemW,
     WM_CLOSE,
     WM_COMMAND,
+    WM_MCP_CHILD_EXITED,
+    WM_MCP_INSTALL_CHECKED,
+    WM_MCP_INSTALL_DONE,
     WM_CTLCOLORBTN,
     WM_CTLCOLOREDIT,
     WM_CTLCOLORSTATIC,
@@ -91,7 +94,7 @@ use crate::ffi::{
 use crate::state::{Mode, save_settings, state};
 use crate::install::{apply_autostart, create_desktop_shortcut, shortcut_path};
 use crate::pad::{render_overlay, set_mode, swap_rb};
-use crate::mcp::{install_mcp, refresh_mcp_status, restart_mcp};
+use crate::mcp::{install_abandon, install_mcp, on_install_checked, on_install_done, refresh_mcp_status, restart_mcp};
 use crate::updater::{check_update};
 use crate::ui::{
     get_check,
@@ -107,6 +110,12 @@ use crate::ui::{
 // パッドは止めない: パッド経由のクリックでそのまま操作できる)
 
 static mut SETTINGS_HWND: Hwnd = 0;
+
+/// 設定画面のハンドル (開いていなければ 0)。他のモジュールが
+/// 表示の追いつき通知を送るために使う
+pub(crate) fn settings_hwnd() -> Hwnd {
+    unsafe { SETTINGS_HWND }
+}
 
 struct SettingsUi {
     pub(crate) tab: Hwnd,
@@ -615,8 +624,8 @@ pub(crate) unsafe extern "system" fn settings_wndproc(hwnd: Hwnd, msg: u32, w: u
                 return 0;
             }
             if id == IDC_MCP_INSTALL {
+                // バックグラウンドで進み、結果は WM_MCP_INSTALL_* で受ける
                 install_mcp(hwnd);
-                refresh_mcp_status(hwnd);
             }
             if id == IDC_MCP_RESTART {
                 let main = unsafe { SETTINGS_MAIN };
@@ -654,6 +663,19 @@ pub(crate) unsafe extern "system" fn settings_wndproc(hwnd: Hwnd, msg: u32, w: u
             }
             0
         }
+        WM_MCP_CHILD_EXITED => {
+            // 本体窓からの転送：MCP の子が終わったので表示を追いつかせる
+            refresh_mcp_status(hwnd);
+            0
+        }
+        WM_MCP_INSTALL_CHECKED => {
+            on_install_checked(hwnd);
+            0
+        }
+        WM_MCP_INSTALL_DONE => {
+            on_install_done(hwnd);
+            0
+        }
         WM_CLOSE => {
             unsafe {
                 DestroyWindow(hwnd);
@@ -661,6 +683,7 @@ pub(crate) unsafe extern "system" fn settings_wndproc(hwnd: Hwnd, msg: u32, w: u
             0
         }
         WM_DESTROY => {
+            install_abandon();
             unsafe {
                 SETTINGS_HWND = 0;
                 if let Some(ui) = SETTINGS_UI.take() {
