@@ -523,7 +523,7 @@ pub(crate) fn on_install_done(main: Hwnd) {
                 msgbox(
                     main,
                     &format!(
-                        "TouchCursorMCP {} をインストールしました。\nパッドのMCP呼び出しパッドから起動できます。",
+                        "TouchCursorMCP {} をインストールしました。\n画面のMCP呼び出しパッドから起動できます。",
                         tag
                     ),
                     MB_OK,
