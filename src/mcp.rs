@@ -5,6 +5,7 @@ use crate::ffi::{
     CREATE_NO_WINDOW,
     GetDlgItem,
     Hwnd,
+    IDC_MCP_ACTION,
     IDC_MCP_STATUS,
     IDOK,
     MB_OK,
@@ -125,19 +126,21 @@ pub(crate) fn stop_mcp(hwnd: Hwnd) {
 /// 上げ直す。止まっていれば起動だけする。落とすのは自分が起動
 /// した子プロセスだけ (stop_mcp が保持分しか触らない)。
 /// ブリッジ側の「前回の範囲で共有を開始する」が入っていれば、
-/// 再起動だけで共有まで戻るのが狙い
+/// 再起動だけで共有まで戻るのが狙い。
+/// 結果は再起動ボタンの左の行 (IDC_MCP_ACTION) に出す。
+/// 状態ラベル (IDC_MCP_STATUS) は設置状態専用なので触らない
 pub(crate) fn restart_mcp(main: Hwnd, settings_hwnd: Hwnd) {
     let was_active = state().mcp_active;
     stop_mcp(main);
     launch_mcp(main);
     if state().mcp_active {
         let text = if was_active {
-            "状態：再起動しました"
+            "再起動しました"
         } else {
-            "状態：起動しました"
+            "起動しました"
         };
         unsafe {
-            let h = GetDlgItem(settings_hwnd, IDC_MCP_STATUS as i32);
+            let h = GetDlgItem(settings_hwnd, IDC_MCP_ACTION as i32);
             if h != 0 {
                 SetWindowTextW(h, wide(text).as_ptr());
             }

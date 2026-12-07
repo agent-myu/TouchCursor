@@ -30,6 +30,7 @@ use crate::ffi::{
     IDC_HINT_SHOW,
     IDC_HINT_TEXT,
     IDC_KB_SHOW,
+    IDC_MCP_ACTION,
     IDC_MCP_AUTOSTART,
     IDC_MCP_INSTALL,
     IDC_MCP_RESTART,
@@ -307,7 +308,7 @@ pub(crate) fn open_settings(main: Hwnd) {
         mcp.push(make_control(hwnd, "STATIC", "MCP 連携", 0, sc(16), sc(cy), sc(460), sc(18), 0, ui_font));
         mcp.push(make_control(hwnd, "STATIC", "", 0, sc(16), sc(cy + 26), sc(300), sc(26), IDC_MCP_STATUS, ui_font));
         mcp.push(make_control(hwnd, "BUTTON", "インストール / 更新", 0, sc(332), sc(cy + 22), sc(168), sc(30), IDC_MCP_INSTALL, ui_font));
-        mcp.push(make_control(hwnd, "STATIC", "ブリッジを起動し直します", 0, sc(16), sc(cy + 64), sc(300), sc(26), 0, ui_font));
+        mcp.push(make_control(hwnd, "STATIC", "ブリッジを起動し直します", 0, sc(16), sc(cy + 64), sc(300), sc(26), IDC_MCP_ACTION, ui_font));
         mcp.push(make_control(hwnd, "BUTTON", "MCP を再起動", 0, sc(332), sc(cy + 60), sc(168), sc(30), IDC_MCP_RESTART, ui_font));
         let chk_mcp_autostart = make_control(hwnd, "BUTTON", "起動時に MCP を起動する", BS_AUTOCHECKBOX, sc(16), sc(cy + 100), sc(460), sc(24), IDC_MCP_AUTOSTART, ui_font);
         mcp.push(chk_mcp_autostart);
