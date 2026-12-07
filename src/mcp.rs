@@ -5,7 +5,9 @@ use crate::ffi::{
     CREATE_NO_WINDOW,
     GetDlgItem,
     Hwnd,
-    IDC_MCP_ACTION,
+    IDC_MCP_APP_STATUS,
+    IDC_MCP_INSTALL,
+    IDC_MCP_RESTART,
     IDC_MCP_STATUS,
     IDOK,
     MB_OK,
@@ -121,31 +123,16 @@ pub(crate) fn stop_mcp(hwnd: Hwnd) {
     exit_mcp(hwnd);
 }
 
-/// ブリッジを再起動する (設定画面の「MCP を再起動」用)。
+/// MCP を起動／再起動する (設定画面の起動／再起動ボタン用)。
 /// 動いていれば通常の停止経路で落としてから、通常の起動経路で
 /// 上げ直す。止まっていれば起動だけする。落とすのは自分が起動
 /// した子プロセスだけ (stop_mcp が保持分しか触らない)。
-/// ブリッジ側の「前回の範囲で共有を開始する」が入っていれば、
+/// MCP 側の「前回の範囲で共有を開始する」が入っていれば、
 /// 再起動だけで共有まで戻るのが狙い。
-/// 結果は再起動ボタンの左の行 (IDC_MCP_ACTION) に出す。
-/// 状態ラベル (IDC_MCP_STATUS) は設置状態専用なので触らない
-pub(crate) fn restart_mcp(main: Hwnd, settings_hwnd: Hwnd) {
-    let was_active = state().mcp_active;
+/// 表示の更新は呼び出し側が refresh_mcp_status で行う
+pub(crate) fn restart_mcp(main: Hwnd) {
     stop_mcp(main);
     launch_mcp(main);
-    if state().mcp_active {
-        let text = if was_active {
-            "再起動しました"
-        } else {
-            "起動しました"
-        };
-        unsafe {
-            let h = GetDlgItem(settings_hwnd, IDC_MCP_ACTION as i32);
-            if h != 0 {
-                SetWindowTextW(h, wide(text).as_ptr());
-            }
-        }
-    }
 }
 
 /// タイマから子プロセスの終了を見張る
@@ -167,20 +154,35 @@ pub(crate) fn watch_mcp(hwnd: Hwnd) {
 // ---------- TouchCursorMCP 連携 ----------
 // 起動・監視・停止は launch_mcp / watch_mcp / stop_mcp (MCP ボタン近く) を参照
 
-/// MCP ブリッジの状態表示 (exe があるかどうかだけを見る)
+/// MCP タブの表示を実態に合わせる。行ごとに状況とボタンを対応させる：
+/// 導入状況 (exe があるかどうかと記録済みの版) とボタン (インストール／更新)、
+/// 動作状況 (自分の子として動いているかどうか) とボタン (起動／再起動)。
+/// 動作状況は TC から見た状態で、別に単独で動いている MCP は見えない
 pub(crate) fn refresh_mcp_status(settings_hwnd: Hwnd) {
-    let text = if !settings_path().with_file_name("TouchCursorMCP.exe").exists() {
-        "状態：未インストール".to_string()
+    let installed = settings_path().with_file_name("TouchCursorMCP.exe").exists();
+    let text = if !installed {
+        "導入状況：未導入".to_string()
     } else if state().mcp_version.is_empty() {
-        "状態：インストール済み".to_string()
+        "導入状況：済み".to_string()
     } else {
-        format!("状態：インストール済み ({})", state().mcp_version)
+        format!("導入状況：済み ({})", state().mcp_version)
+    };
+    let app_text = if state().mcp_active {
+        "動作状況：起動中"
+    } else {
+        "動作状況：停止中"
     };
     unsafe {
-        let h = GetDlgItem(settings_hwnd, IDC_MCP_STATUS as i32);
-        if h != 0 {
-            SetWindowTextW(h, wide(&text).as_ptr());
-        }
+        let set = |id: usize, s: &str| {
+            let h = GetDlgItem(settings_hwnd, id as i32);
+            if h != 0 {
+                SetWindowTextW(h, wide(s).as_ptr());
+            }
+        };
+        set(IDC_MCP_STATUS, &text);
+        set(IDC_MCP_INSTALL, if installed { "更新" } else { "インストール" });
+        set(IDC_MCP_APP_STATUS, app_text);
+        set(IDC_MCP_RESTART, if state().mcp_active { "再起動" } else { "起動" });
     }
 }
 
