@@ -1,6 +1,8 @@
 //! アップデート確認 (main.rs から機械的に分割。振る舞い変更なし)
 
 use std::os::windows::process::CommandExt;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use crate::ffi::{
     CREATE_NO_WINDOW,
     CloseHandle,
@@ -9,6 +11,9 @@ use crate::ffi::{
     IDOK,
     MB_OK,
     MB_OKCANCEL,
+    PostMessageW,
+    WM_UPDATE_CHECKED,
+    WM_UPDATE_DOWNLOADED,
 };
 use crate::state::{state};
 use crate::install::{MUTEX_HANDLE};
@@ -32,11 +37,50 @@ pub(crate) fn curl_err(prefix: &str, out: &std::process::Output) -> String {
     }
 }
 
+/// アップデート確認の結果受け渡し (MCP のインストールと同じ型)。
+/// ワーカーはネットワークとファイルだけを担当し、結果をスロットに
+/// 入れて PostMessage で本体窓 (UI スレッド) に知らせる。
+/// ダイアログとトレイアイコン、exe の差し替えと再起動は UI 側が行う
+enum UpdateMsg {
+    CheckFailed(String),
+    Latest,
+    Available(String),
+    Downloaded(Result<std::path::PathBuf, String>),
+}
+
+static UPDATE_BUSY: AtomicBool = AtomicBool::new(false);
+static UPDATE_RESULT: Mutex<Option<UpdateMsg>> = Mutex::new(None);
+
+fn store_update_result(msg: UpdateMsg) {
+    if let Ok(mut slot) = UPDATE_RESULT.lock() {
+        *slot = Some(msg);
+    }
+}
+
+fn take_update_result() -> Option<UpdateMsg> {
+    UPDATE_RESULT.lock().ok().and_then(|mut slot| slot.take())
+}
+
+/// アップデート確認の入口 (UI スレッド)。確認ワーカーを立てて
+/// すぐ戻る。結果は WM_UPDATE_CHECKED で on_update_checked が受ける。
+/// hwnd は本体窓 (トレイ／設定のどちらの入口でも本体窓が渡される)
 pub(crate) fn check_update(hwnd: Hwnd) {
+    if UPDATE_BUSY.swap(true, Ordering::SeqCst) {
+        return; // 確認中 (トレイアイコンも青のまま)
+    }
+    let _ = take_update_result();
     tray_modify_icon(hwnd, state().icon_upd); // 確認中は青アイコン
-    let current = env!("CARGO_PKG_VERSION");
-    // GitHub API は使わない (レート制限回避)。
-    // releases/latest のリダイレクト先 URL 末尾が最新タグ。
+    std::thread::spawn(move || {
+        let msg = check_latest();
+        store_update_result(msg);
+        unsafe { PostMessageW(hwnd, WM_UPDATE_CHECKED, 0, 0) };
+    });
+}
+
+/// 最新版の確認 (ワーカー側。UI と状態には触らない)。
+/// GitHub API は使わない (レート制限回避)。
+/// releases/latest のリダイレクト先 URL 末尾が最新タグ
+fn check_latest() -> UpdateMsg {
     let out = std::process::Command::new("curl.exe")
         .args([
             "-fsSL",
@@ -54,43 +98,59 @@ pub(crate) fn check_update(hwnd: Hwnd) {
         .output();
     let final_url = match out {
         Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
-        Ok(o) => {
-            refresh_tray_icon(hwnd);
-            msgbox(hwnd, &curl_err("アップデート情報を取得できませんでした", &o), MB_OK);
-            return;
-        }
+        Ok(o) => return UpdateMsg::CheckFailed(curl_err("アップデート情報を取得できませんでした", &o)),
         Err(e) => {
-            refresh_tray_icon(hwnd);
-            msgbox(hwnd, &format!("curl.exe を起動できませんでした: {}", e), MB_OK);
-            return;
+            return UpdateMsg::CheckFailed(format!("curl.exe を起動できませんでした: {}", e));
         }
     };
     let tag = match final_url.rsplit("/tag/").next() {
         Some(t) if t.starts_with('v') => t.to_string(),
-        _ => {
-            refresh_tray_icon(hwnd);
-            msgbox(hwnd, "最新版のタグを読み取れませんでした", MB_OK);
-            return;
-        }
+        _ => return UpdateMsg::CheckFailed("最新版のタグを読み取れませんでした".to_string()),
     };
-    if parse_version(&tag) <= parse_version(current) {
-        refresh_tray_icon(hwnd);
-        msgbox(hwnd, &format!("最新版です (v{})", current), MB_OK);
-        return;
+    if parse_version(&tag) <= parse_version(env!("CARGO_PKG_VERSION")) {
+        return UpdateMsg::Latest;
     }
+    UpdateMsg::Available(tag)
+}
+
+/// 確認結果の受け取り (本体窓・UI スレッド)。確認ダイアログを出し、
+/// OK ならダウンロードワーカーへ進む
+pub(crate) fn on_update_checked(hwnd: Hwnd) {
+    match take_update_result() {
+        Some(UpdateMsg::CheckFailed(m)) => {
+            msgbox(hwnd, &m, MB_OK);
+            finish_update(hwnd);
+        }
+        Some(UpdateMsg::Latest) => {
+            msgbox(hwnd, &format!("最新版です (v{})", env!("CARGO_PKG_VERSION")), MB_OK);
+            finish_update(hwnd);
+        }
+        Some(UpdateMsg::Available(tag)) => {
+            if msgbox(
+                hwnd,
+                &format!("新しいバージョン {} があります。更新しますか？", tag),
+                MB_OKCANCEL,
+            ) == IDOK
+            {
+                std::thread::spawn(move || {
+                    let result = download_update(&tag);
+                    store_update_result(UpdateMsg::Downloaded(result));
+                    unsafe { PostMessageW(hwnd, WM_UPDATE_DOWNLOADED, 0, 0) };
+                });
+            } else {
+                finish_update(hwnd);
+            }
+        }
+        _ => finish_update(hwnd),
+    }
+}
+
+/// 新版の zip を取得して展開する (ワーカー側)。展開先のフォルダを返す
+fn download_update(tag: &str) -> Result<std::path::PathBuf, String> {
     let url = format!(
         "https://github.com/agent-myu/TouchCursor/releases/download/{}/TouchCursor.zip",
         tag
     );
-    if msgbox(
-        hwnd,
-        &format!("新しいバージョン {} があります。更新しますか？", tag),
-        MB_OKCANCEL,
-    ) != IDOK
-    {
-        refresh_tray_icon(hwnd);
-        return;
-    }
     let dir = std::env::temp_dir().join("TouchCursor-update");
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::create_dir_all(&dir);
@@ -101,45 +161,53 @@ pub(crate) fn check_update(hwnd: Hwnd) {
         .output();
     match dl {
         Ok(o) if o.status.success() => {}
-        Ok(o) => {
-            refresh_tray_icon(hwnd);
-            msgbox(hwnd, &curl_err("ダウンロードに失敗しました", &o), MB_OK);
-            return;
-        }
-        Err(e) => {
-            refresh_tray_icon(hwnd);
-            msgbox(hwnd, &format!("curl.exe を起動できませんでした: {}", e), MB_OK);
-            return;
-        }
+        Ok(o) => return Err(curl_err("ダウンロードに失敗しました", &o)),
+        Err(e) => return Err(format!("curl.exe を起動できませんでした: {}", e)),
     }
     let ex = std::process::Command::new("tar.exe")
         .args(["-xf", zip.to_str().unwrap_or(""), "-C", dir.to_str().unwrap_or("")])
         .creation_flags(CREATE_NO_WINDOW)
         .status();
     if !matches!(ex, Ok(s) if s.success()) {
-        refresh_tray_icon(hwnd);
-        msgbox(hwnd, "展開に失敗しました", MB_OK);
-        return;
+        return Err("展開に失敗しました".to_string());
     }
+    Ok(dir)
+}
+
+/// ダウンロード結果の受け取り (本体窓・UI スレッド)。
+/// exe の差し替えと再起動はここで行う (従来どおり)
+pub(crate) fn on_update_downloaded(hwnd: Hwnd) {
+    let dir = match take_update_result() {
+        Some(UpdateMsg::Downloaded(Ok(dir))) => dir,
+        Some(UpdateMsg::Downloaded(Err(m))) => {
+            msgbox(hwnd, &m, MB_OK);
+            finish_update(hwnd);
+            return;
+        }
+        _ => {
+            finish_update(hwnd);
+            return;
+        }
+    };
     let new_exe = dir.join("TouchCursor.exe");
     let cur_exe = match std::env::current_exe() {
         Ok(p) => p,
         Err(_) => {
-            refresh_tray_icon(hwnd);
+            finish_update(hwnd);
             return;
         }
     };
     let old_exe = cur_exe.with_extension("old");
     let _ = std::fs::remove_file(&old_exe);
     if std::fs::rename(&cur_exe, &old_exe).is_err() {
-        refresh_tray_icon(hwnd);
         msgbox(hwnd, "exe の差し替えに失敗しました", MB_OK);
+        finish_update(hwnd);
         return;
     }
     if std::fs::copy(&new_exe, &cur_exe).is_err() {
         let _ = std::fs::rename(&old_exe, &cur_exe);
-        refresh_tray_icon(hwnd);
         msgbox(hwnd, "exe の差し替えに失敗しました", MB_OK);
+        finish_update(hwnd);
         return;
     }
     // 新版が二重起動チェックに引っかからないよう、先にミューテックスを手放す
@@ -153,4 +221,10 @@ pub(crate) fn check_update(hwnd: Hwnd) {
     // PostQuitMessage を直接呼ばず DestroyWindow 経由で終える
     // (WM_DESTROY 側のトレイアイコン削除とホットキー解除を通すため)
     unsafe { DestroyWindow(hwnd) };
+}
+
+/// アップデート確認の締め (UI スレッド)：アイコンと実行中フラグを戻す
+fn finish_update(hwnd: Hwnd) {
+    UPDATE_BUSY.store(false, Ordering::SeqCst);
+    refresh_tray_icon(hwnd);
 }

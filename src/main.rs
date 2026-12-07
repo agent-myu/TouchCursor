@@ -58,6 +58,8 @@ use crate::ffi::{
     WM_LBUTTONUP,
     WM_MCP_CHILD_EXITED,
     WM_PAINT,
+    WM_UPDATE_CHECKED,
+    WM_UPDATE_DOWNLOADED,
     WM_POINTERDOWN,
     WM_POINTERUP,
     WM_POINTERUPDATE,
@@ -92,6 +94,7 @@ use crate::tray::{
     tray_menu,
 };
 use crate::mcp::{launch_mcp, on_mcp_child_exited, watch_mcp};
+use crate::updater::{on_update_checked, on_update_downloaded};
 use crate::ui::{wide};
 use crate::calib::{open_calibration};
 // ---------- ウィンドウプロシージャ ----------
@@ -148,6 +151,15 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w: usize, l: isize) -> 
         WM_MCP_CHILD_EXITED => {
             // 監視スレッドからの通知。後始末は on_mcp_child_exited が行う
             on_mcp_child_exited(hwnd);
+            0
+        }
+        WM_UPDATE_CHECKED => {
+            // アップデート確認ワーカーからの結果受け取り
+            on_update_checked(hwnd);
+            0
+        }
+        WM_UPDATE_DOWNLOADED => {
+            on_update_downloaded(hwnd);
             0
         }
         WM_TIMER => {
