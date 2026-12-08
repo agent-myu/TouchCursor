@@ -328,6 +328,22 @@ pub fn parse_version(s: &str) -> (u32, u32, u32, u32) {
     (a, b, c, pre)
 }
 
+/// exe のバージョンリソースで StringFileInfo を引くための
+/// サブブロック名 (言語・コードページを4桁16進でつなぐ)
+pub fn version_sub_block(lang: u16, cp: u16) -> String {
+    format!("\\StringFileInfo\\{:04x}{:04x}\\FileVersion", lang, cp)
+}
+
+/// 版文字列の表記をタグ形式 ("vX.Y.Z") にそろえる
+pub fn with_v_prefix(s: &str) -> String {
+    let t = s.trim();
+    if t.starts_with('v') {
+        t.to_string()
+    } else {
+        format!("v{}", t)
+    }
+}
+
 // ---------- ジェスチャ分類 ----------
 
 /// タップ成立: 接地が TAP_MAX_MS 以内・動いていない・1本指だけ
@@ -487,6 +503,17 @@ mod tests {
         // 次の版の RC が大きい
         assert!(parse_version("v0.12.0") > parse_version("v0.12.0-rc.3"));
         assert!(parse_version("v0.12.0-rc.1") > parse_version("v0.11.7"));
+    }
+
+    #[test]
+    fn version_resource_helpers() {
+        assert_eq!(version_sub_block(0x0409, 0x04b0), "\\StringFileInfo\\040904b0\\FileVersion");
+        assert_eq!(version_sub_block(0x0411, 0x04b0), "\\StringFileInfo\\041104b0\\FileVersion");
+        assert_eq!(with_v_prefix("0.15.0"), "v0.15.0");
+        assert_eq!(with_v_prefix("v0.15.0"), "v0.15.0");
+        assert_eq!(with_v_prefix(" 0.15.0-rc.1 "), "v0.15.0-rc.1");
+        // exe から読んだ版もタグと同じ物差しで比較できる
+        assert!(parse_version(&with_v_prefix("0.15.0")) > parse_version("v0.14.2"));
     }
 
     #[test]

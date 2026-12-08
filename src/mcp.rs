@@ -33,6 +33,9 @@ use crate::ffi::{
     WaitForSingleObject,
 
     DUPLICATE_SAME_ACCESS,
+    GetFileVersionInfoSizeW,
+    GetFileVersionInfoW,
+    VerQueryValueW,
 };
 use crate::settings_ui::settings_hwnd;
 use crate::state::{Mode, save_settings, settings_path, state};
@@ -243,8 +246,91 @@ pub(crate) fn on_mcp_child_exited(main: Hwnd) {
 // ---------- TouchCursorMCP 連携 ----------
 // 起動・監視・停止は launch_mcp / watch_mcp / stop_mcp (MCP ボタン近く) を参照
 
+/// exe のバージョンリソースから FileVersion を取り出す。
+/// 数値フィールド (VS_FIXEDFILEINFO) には "-rc.N" が入らないため
+/// 文字列を正とし、文字列が引けないときだけ数値から組み立てる。
+/// 言語／コードページは Translation から引き、引けなければ
+/// 代表的な組 (en-US / ja) を試す
+fn exe_file_version(path: &std::path::Path) -> Option<String> {
+    use std::ffi::c_void;
+    use touch_cursor::logic::{version_sub_block, with_v_prefix};
+    let wpath = wide(&path.to_string_lossy());
+    unsafe {
+        let mut handle: u32 = 0;
+        let size = GetFileVersionInfoSizeW(wpath.as_ptr(), &mut handle);
+        if size == 0 {
+            return None;
+        }
+        let mut block = vec![0u8; size as usize];
+        if GetFileVersionInfoW(wpath.as_ptr(), 0, size, block.as_mut_ptr() as *mut c_void) == 0 {
+            return None;
+        }
+        let base = block.as_ptr() as *const c_void;
+        let query = |sub: &str| -> Option<(*const c_void, u32)> {
+            let wsub = wide(sub);
+            let mut ptr: *mut c_void = std::ptr::null_mut();
+            let mut len: u32 = 0;
+            if VerQueryValueW(base, wsub.as_ptr(), &mut ptr, &mut len) != 0 && !ptr.is_null() && len > 0 {
+                Some((ptr, len))
+            } else {
+                None
+            }
+        };
+        // 言語／コードページの候補： Translation の先頭を筆頭に代表組
+        let mut pairs: Vec<(u16, u16)> = Vec::new();
+        if let Some((ptr, len)) = query("\\VarFileInfo\\Translation") {
+            if len >= 4 {
+                let v = *(ptr as *const u32);
+                pairs.push(((v & 0xFFFF) as u16, (v >> 16) as u16));
+            }
+        }
+        for p in [(0x0409u16, 0x04b0u16), (0x0411, 0x04b0), (0x0409, 0x0000)] {
+            if !pairs.contains(&p) {
+                pairs.push(p);
+            }
+        }
+        for (lang, cp) in pairs {
+            if let Some((ptr, len)) = query(&version_sub_block(lang, cp)) {
+                let units = std::slice::from_raw_parts(ptr as *const u16, len as usize);
+                let s = String::from_utf16_lossy(units);
+                let s = s.trim_end_matches('\0').trim();
+                if !s.is_empty() {
+                    return Some(with_v_prefix(s));
+                }
+            }
+        }
+        // 数値フォールバック： VS_FIXEDFILEINFO (先頭 DWORD が
+        // シグネチャ、u32 の [2] が dwFileVersionMS、[3] が
+        // dwFileVersionLS)
+        if let Some((ptr, len)) = query("\\") {
+            if len >= 16 {
+                let d = ptr as *const u32;
+                if *d == 0xFEEF_04BD {
+                    let ms = *d.add(2);
+                    let ls = *d.add(3);
+                    return Some(format!("v{}.{}.{}", ms >> 16, ms & 0xFFFF, ls >> 16));
+                }
+            }
+        }
+        None
+    }
+}
+
+/// 表示と比較に使う「現在の MCP の版」。exe のバージョン
+/// リソースが正で、単体更新や手動差し替えにも追随する。
+/// 取れないときだけ ini の記録 (TC 自身が導入したときの版) へ落とす
+fn current_mcp_version() -> String {
+    let path = settings_path().with_file_name("TouchCursorMCP.exe");
+    if path.exists() {
+        if let Some(v) = exe_file_version(&path) {
+            return v;
+        }
+    }
+    state().mcp_version.clone()
+}
+
 /// MCP タブの表示を実態に合わせる。行ごとに状況とボタンを対応させる：
-/// 導入状況 (exe があるかどうかと記録済みの版) とボタン (インストール／アップデートを確認)、
+/// 導入状況 (exe があるかどうかと exe の版) とボタン (インストール／アップデートを確認)、
 /// 動作状況 (自分の子として動いているかどうか) とボタン (起動／再起動)。
 /// 動作状況は TC から見た状態で、別に単独で動いている MCP は見えない
 pub(crate) fn refresh_mcp_status(settings_hwnd: Hwnd) {
@@ -259,12 +345,13 @@ pub(crate) fn refresh_mcp_status(settings_hwnd: Hwnd) {
         // 導入の実行中は導入状況の行を進捗表示が握っているので、
         // 実態表示で上書きしない (子の終了通知などで呼ばれる)
         if !INSTALL_BUSY.load(Ordering::SeqCst) {
+            let ver = if installed { current_mcp_version() } else { String::new() };
             let text = if !installed {
                 "導入状況：未導入".to_string()
-            } else if state().mcp_version.is_empty() {
+            } else if ver.is_empty() {
                 "導入状況：済み".to_string()
             } else {
-                format!("導入状況：済み ({})", state().mcp_version)
+                format!("導入状況：済み ({})", ver)
             };
             set(IDC_MCP_STATUS, &text);
             set(IDC_MCP_INSTALL, if installed { "アップデートを確認" } else { "インストール" });
@@ -331,9 +418,9 @@ pub(crate) fn install_mcp(main: Hwnd) {
     }
     let _ = take_install_result(); // 前回の残りがあれば掃除
     set_install_phase("導入状況：確認中…");
-    // 記録済みの版と比較する (自前アップデートと同じ流儀)
+    // exe の版と比較する (自前アップデートと同じ流儀)
     let installed = if settings_path().with_file_name("TouchCursorMCP.exe").exists() {
-        state().mcp_version.clone()
+        current_mcp_version()
     } else {
         String::new()
     };

@@ -591,6 +591,20 @@ pub(crate) unsafe fn GetLongPathNameW(short_path: *const u16, long_path: *mut u1
     FileSystem::GetLongPathNameW(short_path, long_path, buf_len)
 }
 
+// ---------- version.dll (exe のバージョンリソース読み取り) ----------
+
+pub(crate) unsafe fn GetFileVersionInfoSizeW(filename: *const u16, handle: *mut u32) -> u32 {
+    FileSystem::GetFileVersionInfoSizeW(filename, handle)
+}
+
+pub(crate) unsafe fn GetFileVersionInfoW(filename: *const u16, handle: u32, len: u32, data: *mut c_void) -> i32 {
+    FileSystem::GetFileVersionInfoW(filename, handle, len, data)
+}
+
+pub(crate) unsafe fn VerQueryValueW(block: *const c_void, sub_block: *const u16, buffer: *mut *mut c_void, len: *mut u32) -> i32 {
+    FileSystem::VerQueryValueW(block, sub_block, buffer, len)
+}
+
 // ---------- gdi32 ----------
 
 pub(crate) unsafe fn GetStockObject(obj: i32) -> isize {
