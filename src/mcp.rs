@@ -35,6 +35,8 @@ use crate::ffi::{
     DUPLICATE_SAME_ACCESS,
     GetFileVersionInfoSizeW,
     GetFileVersionInfoW,
+    VS_FFI_SIGNATURE,
+    VS_FIXEDFILEINFO,
     VerQueryValueW,
 };
 use crate::settings_ui::settings_hwnd;
@@ -258,10 +260,13 @@ fn exe_file_version(path: &std::path::Path) -> Option<String> {
     unsafe {
         let mut handle: u32 = 0;
         let size = GetFileVersionInfoSizeW(wpath.as_ptr(), &mut handle);
-        if size == 0 {
+        // 破損した exe で極端なサイズが返った場合の OOM 防止に上限を置く
+        if size == 0 || size > 4 * 1024 * 1024 {
             return None;
         }
-        let mut block = vec![0u8; size as usize];
+        // u32 の Vec で確保して先頭の 4 バイト境界を保証する。
+        // 内部の読み取りはアラインメントを仮定せず read_unaligned で行う
+        let mut block = vec![0u32; (size as usize).div_ceil(4)];
         if GetFileVersionInfoW(wpath.as_ptr(), 0, size, block.as_mut_ptr() as *mut c_void) == 0 {
             return None;
         }
@@ -276,38 +281,48 @@ fn exe_file_version(path: &std::path::Path) -> Option<String> {
                 None
             }
         };
-        // 言語／コードページの候補： Translation の先頭を筆頭に代表組
+        // 言語／コードページの候補： Translation の全エントリを
+        // 筆頭に、代表組 (en-US / ja / 言語ニュートラル) を試す
         let mut pairs: Vec<(u16, u16)> = Vec::new();
         if let Some((ptr, len)) = query("\\VarFileInfo\\Translation") {
-            if len >= 4 {
-                let v = *(ptr as *const u32);
-                pairs.push(((v & 0xFFFF) as u16, (v >> 16) as u16));
+            for i in 0..(len as usize / 4) {
+                let v = std::ptr::read_unaligned((ptr as *const u32).add(i));
+                let pair = ((v & 0xFFFF) as u16, (v >> 16) as u16);
+                if !pairs.contains(&pair) {
+                    pairs.push(pair);
+                }
             }
         }
-        for p in [(0x0409u16, 0x04b0u16), (0x0411, 0x04b0), (0x0409, 0x0000)] {
+        for p in [
+            (0x0409u16, 0x04b0u16),
+            (0x0411, 0x04b0),
+            (0x0000, 0x04b0),
+            (0x0409, 0x0000),
+        ] {
             if !pairs.contains(&p) {
                 pairs.push(p);
             }
         }
         for (lang, cp) in pairs {
             if let Some((ptr, len)) = query(&version_sub_block(lang, cp)) {
-                let units = std::slice::from_raw_parts(ptr as *const u16, len as usize);
-                let s = String::from_utf16_lossy(units);
+                let up = ptr as *const u16;
+                let units: Vec<u16> = (0..len as usize)
+                    .map(|i| std::ptr::read_unaligned(up.add(i)))
+                    .collect();
+                let s = String::from_utf16_lossy(&units);
                 let s = s.trim_end_matches('\0').trim();
                 if !s.is_empty() {
                     return Some(with_v_prefix(s));
                 }
             }
         }
-        // 数値フォールバック： VS_FIXEDFILEINFO (先頭 DWORD が
-        // シグネチャ、u32 の [2] が dwFileVersionMS、[3] が
-        // dwFileVersionLS)
+        // 数値フォールバック： VS_FIXEDFILEINFO を型で読む
         if let Some((ptr, len)) = query("\\") {
-            if len >= 16 {
-                let d = ptr as *const u32;
-                if *d == 0xFEEF_04BD {
-                    let ms = *d.add(2);
-                    let ls = *d.add(3);
+            if len as usize >= std::mem::size_of::<VS_FIXEDFILEINFO>() {
+                let info = std::ptr::read_unaligned(ptr as *const VS_FIXEDFILEINFO);
+                if info.dwSignature == VS_FFI_SIGNATURE as u32 {
+                    let ms = info.dwFileVersionMS;
+                    let ls = info.dwFileVersionLS;
                     return Some(format!("v{}.{}.{}", ms >> 16, ms & 0xFFFF, ls >> 16));
                 }
             }

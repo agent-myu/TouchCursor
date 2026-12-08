@@ -605,6 +605,8 @@ pub(crate) unsafe fn VerQueryValueW(block: *const c_void, sub_block: *const u16,
     FileSystem::VerQueryValueW(block, sub_block, buffer, len)
 }
 
+pub(crate) use FileSystem::{VS_FFI_SIGNATURE, VS_FIXEDFILEINFO};
+
 // ---------- gdi32 ----------
 
 pub(crate) unsafe fn GetStockObject(obj: i32) -> isize {

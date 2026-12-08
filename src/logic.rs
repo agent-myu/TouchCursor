@@ -334,10 +334,11 @@ pub fn version_sub_block(lang: u16, cp: u16) -> String {
     format!("\\StringFileInfo\\{:04x}{:04x}\\FileVersion", lang, cp)
 }
 
-/// 版文字列の表記をタグ形式 ("vX.Y.Z") にそろえる
+/// 版文字列の表記をタグ形式 ("vX.Y.Z") にそろえる。
+/// 空文字はそのまま返し、大文字の "V" も接頭辞として扱う
 pub fn with_v_prefix(s: &str) -> String {
     let t = s.trim();
-    if t.starts_with('v') {
+    if t.is_empty() || t.starts_with(['v', 'V']) {
         t.to_string()
     } else {
         format!("v{}", t)
@@ -512,6 +513,8 @@ mod tests {
         assert_eq!(with_v_prefix("0.15.0"), "v0.15.0");
         assert_eq!(with_v_prefix("v0.15.0"), "v0.15.0");
         assert_eq!(with_v_prefix(" 0.15.0-rc.1 "), "v0.15.0-rc.1");
+        assert_eq!(with_v_prefix(""), "");
+        assert_eq!(with_v_prefix("V0.15.0"), "V0.15.0");
         // exe から読んだ版もタグと同じ物差しで比較できる
         assert!(parse_version(&with_v_prefix("0.15.0")) > parse_version("v0.14.2"));
     }
