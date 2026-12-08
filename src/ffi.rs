@@ -723,11 +723,13 @@ pub(crate) const ULW_ALPHA: u32 = Wam::ULW_ALPHA;
 pub(crate) const AC_SRC_OVER: u8 = Gdi::AC_SRC_OVER as u8;
 pub(crate) const AC_SRC_ALPHA: u8 = Gdi::AC_SRC_ALPHA as u8;
 
-// 注意: SDK の RGN_DIFF は 4 (windows-sys も 4)。従来の手書き値は 3
-// (本来は RGN_XOR の値) で、パッドのリージョン合成はこの値で運用されて
-// きたため、振る舞いを変えないよう移行後も 3 を維持する。据え置きの
-// 判断は意図的であり、修正する場合は別途検討すること。
-pub(crate) const RGN_DIFF: i32 = 3;
+// RGN_DIFF は windows-sys の値 (4) を使う。従来の手書き値は 3 で、
+// これは本来 RGN_XOR の値だった (バグ)。パッドのリージョン合成
+// (画面全体からカーソル周りの穴を引く) の意図は DIFF が正解で、
+// XOR でも穴が画面内に収まる間は同結果だったため実害は出ていなかった。
+// windows-sys 移行 (rc.4) では振る舞いを変えないため 3 を維持し、
+// agy レビュー (2026-12-08) の指摘を受けて本コミットで修正した。
+pub(crate) const RGN_DIFF: i32 = Gdi::RGN_DIFF;
 
 // windows-sys の SIZE とフィールド名・レイアウト・derive が完全一致するため型エイリアスにした
 pub(crate) type TextSize = Foundation::SIZE;
