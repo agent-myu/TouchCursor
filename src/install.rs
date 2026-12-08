@@ -28,6 +28,9 @@ use crate::ffi::{
     ShellExecuteInfoW,
     Sleep,
     WaitForSingleObject,
+
+    INFINITE,
+    SEE_MASK_NOCLOSEPROCESS,
 };
 use crate::ui::{wide};
 pub(crate) static mut MUTEX_HANDLE: isize = 0;
@@ -336,7 +339,7 @@ fn elevate_autostart(on: bool) -> bool {
     ));
     let mut sei = ShellExecuteInfoW {
         cb_size: std::mem::size_of::<ShellExecuteInfoW>() as u32,
-        f_mask: 0x0000_0040, // SEE_MASK_NOCLOSEPROCESS
+        f_mask: SEE_MASK_NOCLOSEPROCESS,
         hwnd: 0,
         lp_verb: verb.as_ptr(),
         lp_file: file.as_ptr(),
@@ -355,7 +358,7 @@ fn elevate_autostart(on: bool) -> bool {
         if ShellExecuteExW(&mut sei) == 0 || sei.h_process == 0 {
             return false; // UAC でキャンセルされた等
         }
-        WaitForSingleObject(sei.h_process, 0xFFFF_FFFF);
+        WaitForSingleObject(sei.h_process, INFINITE);
         let mut code: u32 = 1;
         GetExitCodeProcess(sei.h_process, &mut code);
         CloseHandle(sei.h_process);

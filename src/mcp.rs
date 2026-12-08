@@ -31,6 +31,8 @@ use crate::ffi::{
     WM_MCP_INSTALL_DONE,
     WM_MCP_SYNC_DISPLAY,
     WaitForSingleObject,
+
+    DUPLICATE_SAME_ACCESS,
 };
 use crate::settings_ui::settings_hwnd;
 use crate::state::{Mode, save_settings, settings_path, state};
@@ -205,8 +207,7 @@ fn duplicate_process_handle(child: &std::process::Child) -> isize {
     unsafe {
         let me = GetCurrentProcess();
         let mut dup: isize = 0;
-        // DUPLICATE_SAME_ACCESS = 0x0000_0002
-        if DuplicateHandle(me, child.as_raw_handle() as isize, me, &mut dup, 0, 0, 0x0000_0002) == 0 {
+        if DuplicateHandle(me, child.as_raw_handle() as isize, me, &mut dup, 0, 0, DUPLICATE_SAME_ACCESS) == 0 {
             return 0;
         }
         dup

@@ -63,6 +63,7 @@ use crate::ffi::{
     ShowWindow,
     Sleep,
     SystemParametersInfoW,
+    SPI_GETWORKAREA,
     TRANSPARENT_BK,
     TextSize,
     ULW_ALPHA,
@@ -130,7 +131,7 @@ pub(crate) fn on_hole_timer(hwnd: Hwnd) {
 /// 作業領域 (タスクバーを除いた使える範囲)
 pub(crate) fn work_area() -> Rect {
     let mut rc = Rect::default();
-    unsafe { SystemParametersInfoW(0x0030, 0, &mut rc as *mut Rect as *mut c_void, 0) };
+    unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut rc as *mut Rect as *mut c_void, 0) };
     if rc.right <= rc.left || rc.bottom <= rc.top {
         rc = Rect {
             left: 0,

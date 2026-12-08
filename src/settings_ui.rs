@@ -90,6 +90,14 @@ use crate::ffi::{
     WS_GROUP,
     WS_SYSMENU,
     WndClassW,
+
+    CC_FULLOPEN,
+    CC_RGBINIT,
+    CF_INITTOLOGFONTSTRUCT,
+    CF_SCREENFONTS,
+    ES_AUTOHSCROLL,
+    MB_ICONERROR,
+    WS_BORDER,
 };
 use crate::state::{Mode, save_settings, state};
 use crate::install::{apply_autostart, create_desktop_shortcut, shortcut_path};
@@ -301,7 +309,7 @@ pub(crate) fn open_settings(main: Hwnd) {
         pad.push(chk_hint_show);
         pad.push(make_control(hwnd, "BUTTON", "表示位置を調整", 0, sc(36), sc(cy + 100), sc(180), sc(28), IDC_MOVE_HINT, ui_font));
         pad.push(make_control(hwnd, "STATIC", "文言", 0, sc(16), sc(cy + 142), sc(44), sc(22), 0, ui_font));
-        let edit_text = make_control(hwnd, "EDIT", "", 0x0080_0000 | 0x0000_0080, sc(64), sc(cy + 138), sc(436), sc(26), IDC_HINT_TEXT, ui_font);
+        let edit_text = make_control(hwnd, "EDIT", "", WS_BORDER | ES_AUTOHSCROLL, sc(64), sc(cy + 138), sc(436), sc(26), IDC_HINT_TEXT, ui_font);
         pad.push(edit_text);
         pad.push(make_control(hwnd, "BUTTON", "文字の色", 0, sc(16), sc(cy + 172), sc(110), sc(28), IDC_COLOR_BTN, ui_font));
         let swatch = make_control(hwnd, "STATIC", "", 0, sc(134), sc(cy + 172), sc(36), sc(28), IDC_COLOR_SWATCH, ui_font);
@@ -428,7 +436,7 @@ fn settings_save(hwnd: Hwnd) -> bool {
         let text = wide("自動起動の登録に失敗しました。UAC がキャンセルされた可能性があります。");
         let cap = wide("TouchCursor 設定");
         unsafe {
-            MessageBoxW(hwnd, text.as_ptr(), cap.as_ptr(), 0x0000_0010); // MB_ICONERROR
+            MessageBoxW(hwnd, text.as_ptr(), cap.as_ptr(), MB_ICONERROR);
         }
         return false;
     }
@@ -547,7 +555,7 @@ pub(crate) unsafe extern "system" fn settings_wndproc(hwnd: Hwnd, msg: u32, w: u
                     instance: 0,
                     rgb_result: swap_rb(cur_rgb),
                     custom_colors: unsafe { CUSTOM_COLORS.as_mut_ptr() },
-                    flags: 0x0000_0001 | 0x0000_0002, // CC_RGBINIT | CC_FULLOPEN
+                    flags: CC_RGBINIT | CC_FULLOPEN,
                     custom_data: 0,
                     hook: 0,
                     template_name: std::ptr::null(),
@@ -588,7 +596,7 @@ pub(crate) unsafe extern "system" fn settings_wndproc(hwnd: Hwnd, msg: u32, w: u
                     hdc: 0,
                     logfont: &mut lf,
                     point_size: 0,
-                    flags: 0x0000_0001 | 0x0000_0040, // CF_SCREENFONTS | CF_INITTOLOGFONTSTRUCT
+                    flags: CF_SCREENFONTS | CF_INITTOLOGFONTSTRUCT,
                     rgb_colors: 0,
                     custom_data: 0,
                     hook: 0,

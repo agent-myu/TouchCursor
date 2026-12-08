@@ -44,6 +44,13 @@ use crate::ffi::{
     TPM_RIGHTALIGN,
     TrackPopupMenu,
     WM_TRAYICON,
+
+    DI_NORMAL,
+    MF_DISABLED,
+    MF_GRAYED,
+    MF_SEPARATOR,
+    TOKEN_ELEVATION,
+    TOKEN_QUERY,
 };
 use crate::state::{Mode, STATE, state};
 use crate::mcp::{launch_mcp, stop_mcp};
@@ -84,15 +91,14 @@ pub(crate) fn load_ico(data: &[u8]) -> isize {
 pub(crate) fn is_elevated() -> bool {
     unsafe {
         let mut token: isize = 0;
-        // TOKEN_QUERY = 0x0008, TokenElevation = 20
-        if OpenProcessToken(GetCurrentProcess(), 0x0008, &mut token) == 0 {
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
             return false;
         }
         let mut elev: u32 = 0;
         let mut ret: u32 = 0;
         let ok = GetTokenInformation(
             token,
-            20,
+            TOKEN_ELEVATION,
             &mut elev as *mut u32 as *mut c_void,
             4,
             &mut ret,
@@ -119,8 +125,7 @@ pub(crate) fn add_shield_badge(icon: isize) -> isize {
         let old = SelectObject(dc, ii.color);
         let shield = LoadIconW(0, 32518); // IDI_SHIELD
         let sz = (w / 2).max(8);
-        // DI_NORMAL = 0x0003
-        DrawIconEx(dc, w - sz, h - sz, shield, sz, sz, 0, 0, 0x0003);
+        DrawIconEx(dc, w - sz, h - sz, shield, sz, sz, 0, 0, DI_NORMAL);
         SelectObject(dc, old);
         DeleteDC(dc);
         let out = CreateIconIndirect(&ii);
@@ -213,14 +218,14 @@ pub(crate) fn tray_menu(hwnd: Hwnd) {
         // パッドの表示/非表示はメニューから外した (ホットキーと
         // トレイアイコンの左クリックで足りるため)
         let ver_label = wide(&format!("TouchCursor v{}", env!("CARGO_PKG_VERSION")));
-        AppendMenuW(menu, 0x0003, 0, ver_label.as_ptr()); // MF_DISABLED | MF_GRAYED
-        AppendMenuW(menu, 0x0800, 0, std::ptr::null()); // セパレータ
+        AppendMenuW(menu, MF_DISABLED | MF_GRAYED, 0, ver_label.as_ptr());
+        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null()); // セパレータ
         if state().mcp_active {
             AppendMenuW(menu, 0, MENU_MCP_STOP, wide("MCPを終了").as_ptr());
-            AppendMenuW(menu, 0x0800, 0, std::ptr::null());
+            AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
         } else {
             AppendMenuW(menu, 0, MENU_MCP_START, wide("MCPを開始").as_ptr());
-            AppendMenuW(menu, 0x0800, 0, std::ptr::null());
+            AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
         }
         AppendMenuW(menu, 0, MENU_CALIB, wide("キャリブレーション").as_ptr());
         AppendMenuW(menu, 0, MENU_SETTINGS, wide("設定").as_ptr());
