@@ -7,7 +7,8 @@
 //!   *mut c_void への変換はラッパー内で行う
 //! - 構造体はフィールド名が windows-sys と異なるものが多いため
 //!   従来の定義を維持し、ポインタのキャストで windows-sys 側へ渡す
-//!   (レイアウトは C の定義と一致させてある)
+//!   (レイアウトは C の定義と一致させてある)。レイアウトの前提は
+//!   各構造体の直後に置いた const assert でコンパイル時に検証する
 //! - Point / Rect / TextSize だけはフィールド名・レイアウト・derive が
 //!   windows-sys と完全一致するため型エイリアスにした
 
@@ -134,6 +135,7 @@ pub(crate) struct Msg {
     pub(crate) pt: Point,
     pub(crate) lprivate: u32,
 }
+const _: () = assert!(std::mem::size_of::<Msg>() == std::mem::size_of::<Wam::MSG>());
 
 #[repr(C)]
 pub(crate) struct WndClassW {
@@ -148,6 +150,7 @@ pub(crate) struct WndClassW {
     pub(crate) lpsz_menu_name: *const u16,
     pub(crate) lpsz_class_name: *const u16,
 }
+const _: () = assert!(std::mem::size_of::<WndClassW>() == std::mem::size_of::<Wam::WNDCLASSW>());
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -169,6 +172,7 @@ pub(crate) struct PointerInfo {
     pub(crate) performance_count: u64,
     pub(crate) button_change_type: u32,
 }
+const _: () = assert!(std::mem::size_of::<PointerInfo>() == std::mem::size_of::<Pointer::POINTER_INFO>());
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -180,6 +184,7 @@ pub(crate) struct MouseInput {
     pub(crate) time: u32,
     pub(crate) dw_extra_info: usize,
 }
+const _: () = assert!(std::mem::size_of::<MouseInput>() == std::mem::size_of::<KeyboardAndMouse::MOUSEINPUT>());
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -188,6 +193,7 @@ pub(crate) struct Input {
     pub(crate) _align: u32,
     pub(crate) mi: MouseInput,
 }
+const _: () = assert!(std::mem::size_of::<Input>() == std::mem::size_of::<KeyboardAndMouse::INPUT>());
 
 #[repr(C)]
 pub(crate) struct PaintStruct {
@@ -198,6 +204,7 @@ pub(crate) struct PaintStruct {
     pub(crate) f_inc_update: i32,
     pub(crate) rgb_reserved: [u8; 32],
 }
+const _: () = assert!(std::mem::size_of::<PaintStruct>() == std::mem::size_of::<Gdi::PAINTSTRUCT>());
 
 #[repr(C)]
 pub(crate) struct BitmapInfoHeader {
@@ -213,12 +220,14 @@ pub(crate) struct BitmapInfoHeader {
     pub(crate) bi_clr_used: u32,
     pub(crate) bi_clr_important: u32,
 }
+const _: () = assert!(std::mem::size_of::<BitmapInfoHeader>() == std::mem::size_of::<Gdi::BITMAPINFOHEADER>());
 
 #[repr(C)]
 pub(crate) struct BitmapInfo {
     pub(crate) header: BitmapInfoHeader,
     pub(crate) colors: [u32; 1],
 }
+const _: () = assert!(std::mem::size_of::<BitmapInfo>() == std::mem::size_of::<Gdi::BITMAPINFO>());
 
 #[repr(C)]
 pub(crate) struct BlendFunction {
@@ -227,6 +236,7 @@ pub(crate) struct BlendFunction {
     pub(crate) source_constant_alpha: u8,
     pub(crate) alpha_format: u8,
 }
+const _: () = assert!(std::mem::size_of::<BlendFunction>() == std::mem::size_of::<Gdi::BLENDFUNCTION>());
 
 #[repr(C)]
 pub(crate) struct NotifyIconDataW {
@@ -250,6 +260,26 @@ pub(crate) struct NotifyIconDataW {
     pub(crate) guid_item: [u8; 16],
     pub(crate) h_balloon_icon: isize,
 }
+// NotifyIconDataW だけは windows-sys 側とサイズが一致しない (自前が
+// 984 バイト、windows-sys が 976 バイト)。実 SDK では uVersion は
+// uTimeout との union で 4 バイトだが、自前定義は u_version の後に
+// _pad2 を置くため、それ以降 (sz_info_title 等) のオフセットと全体
+// サイズがずれる。ただしトレイ通知で実際に使うのは cb_size 〜 sz_tip
+// の範囲で (バルーン通知系のフラグは立てず、u_version も 0 のまま)、
+// cb_size には自前構造体のサイズを入れて渡すので支障はない。
+// 使う範囲の前提として、cb_size 〜 u_version のオフセットが両者で
+// 一致することだけをコンパイル時に押さえる。
+const _: () = assert!(std::mem::offset_of!(NotifyIconDataW, cb_size) == std::mem::offset_of!(Shell::NOTIFYICONDATAW, cbSize));
+const _: () = assert!(std::mem::offset_of!(NotifyIconDataW, hwnd) == std::mem::offset_of!(Shell::NOTIFYICONDATAW, hWnd));
+const _: () = assert!(std::mem::offset_of!(NotifyIconDataW, uid) == std::mem::offset_of!(Shell::NOTIFYICONDATAW, uID));
+const _: () = assert!(std::mem::offset_of!(NotifyIconDataW, flags) == std::mem::offset_of!(Shell::NOTIFYICONDATAW, uFlags));
+const _: () = assert!(std::mem::offset_of!(NotifyIconDataW, callback_message) == std::mem::offset_of!(Shell::NOTIFYICONDATAW, uCallbackMessage));
+const _: () = assert!(std::mem::offset_of!(NotifyIconDataW, hicon) == std::mem::offset_of!(Shell::NOTIFYICONDATAW, hIcon));
+const _: () = assert!(std::mem::offset_of!(NotifyIconDataW, sz_tip) == std::mem::offset_of!(Shell::NOTIFYICONDATAW, szTip));
+const _: () = assert!(std::mem::offset_of!(NotifyIconDataW, dw_state) == std::mem::offset_of!(Shell::NOTIFYICONDATAW, dwState));
+const _: () = assert!(std::mem::offset_of!(NotifyIconDataW, dw_state_mask) == std::mem::offset_of!(Shell::NOTIFYICONDATAW, dwStateMask));
+const _: () = assert!(std::mem::offset_of!(NotifyIconDataW, sz_info) == std::mem::offset_of!(Shell::NOTIFYICONDATAW, szInfo));
+const _: () = assert!(std::mem::offset_of!(NotifyIconDataW, u_version) == std::mem::offset_of!(Shell::NOTIFYICONDATAW, Anonymous));
 
 // ---------- user32 ----------
 // シグネチャが従来と完全一致するものは windows-sys をそのまま再公開する
@@ -687,6 +717,7 @@ pub(crate) struct ShellExecuteInfoW {
     pub(crate) h_icon: isize,
     pub(crate) h_process: isize,
 }
+const _: () = assert!(std::mem::size_of::<ShellExecuteInfoW>() == std::mem::size_of::<Shell::SHELLEXECUTEINFOW>());
 
 pub(crate) const ULW_ALPHA: u32 = Wam::ULW_ALPHA;
 pub(crate) const AC_SRC_OVER: u8 = Gdi::AC_SRC_OVER as u8;
@@ -713,6 +744,7 @@ pub(crate) struct ChooseColorW {
     pub(crate) hook: isize,
     pub(crate) template_name: *const u16,
 }
+const _: () = assert!(std::mem::size_of::<ChooseColorW>() == std::mem::size_of::<Dialogs::CHOOSECOLORW>());
 
 // ---------- comdlg32 ----------
 
@@ -742,6 +774,7 @@ pub(crate) struct LogFontW {
     pub(crate) pitch_and_family: u8,
     pub(crate) face_name: [u16; 32],
 }
+const _: () = assert!(std::mem::size_of::<LogFontW>() == std::mem::size_of::<Gdi::LOGFONTW>());
 
 impl Default for LogFontW {
     fn default() -> Self {
@@ -783,6 +816,7 @@ pub(crate) struct ChooseFontW {
     pub(crate) size_min: i32,
     pub(crate) size_max: i32,
 }
+const _: () = assert!(std::mem::size_of::<ChooseFontW>() == std::mem::size_of::<Dialogs::CHOOSEFONTW>());
 
 pub(crate) static mut CUSTOM_COLORS: [u32; 16] = [0; 16];
 
@@ -795,6 +829,7 @@ pub(crate) struct IconInfo {
     pub(crate) mask: isize,
     pub(crate) color: isize,
 }
+const _: () = assert!(std::mem::size_of::<IconInfo>() == std::mem::size_of::<Wam::ICONINFO>());
 
 #[repr(C)]
 #[derive(Default)]
@@ -807,6 +842,7 @@ pub(crate) struct BitmapHdr {
     pub(crate) bits_pixel: u16,
     pub(crate) bits: *mut c_void,
 }
+const _: () = assert!(std::mem::size_of::<BitmapHdr>() == std::mem::size_of::<Gdi::BITMAP>());
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -816,6 +852,7 @@ pub(crate) struct Guid {
     pub(crate) d3: u16,
     pub(crate) d4: [u8; 8],
 }
+const _: () = assert!(std::mem::size_of::<Guid>() == std::mem::size_of::<windows_sys::core::GUID>());
 
 // タッチキーボード表示用の COM (UIHostNoLaunch / ITipInvocation)
 
@@ -867,6 +904,7 @@ pub(crate) struct TcItemW {
     pub(crate) image: i32,
     pub(crate) lparam: isize,
 }
+const _: () = assert!(std::mem::size_of::<TcItemW>() == std::mem::size_of::<Controls::TCITEMW>());
 
 #[repr(C)]
 pub(crate) struct NmHdr {
@@ -874,12 +912,14 @@ pub(crate) struct NmHdr {
     pub(crate) id_from: usize,
     pub(crate) code: u32,
 }
+const _: () = assert!(std::mem::size_of::<NmHdr>() == std::mem::size_of::<Controls::NMHDR>());
 
 #[repr(C)]
 pub(crate) struct InitCommonControlsExArg {
     pub(crate) size: u32,
     pub(crate) icc: u32,
 }
+const _: () = assert!(std::mem::size_of::<InitCommonControlsExArg>() == std::mem::size_of::<Controls::INITCOMMONCONTROLSEX>());
 
 // ---------- comctl32 / uxtheme / dwmapi ----------
 
